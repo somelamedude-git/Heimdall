@@ -13,7 +13,15 @@ type Store struct {
 	key     []byte
 }
 
-func (s *Store) put(w http.ResponseWriter, r *http.Request) {
+func MakeStore(key []byte) *Store {
+	return &Store{
+		mu:      sync.RWMutex{},
+		secrets: make(map[string][]byte),
+		key:     key,
+	}
+}
+
+func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
@@ -37,7 +45,7 @@ func (s *Store) put(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Store) get(w http.ResponseWriter, r *http.Request) {
+func (s *Store) GetHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)

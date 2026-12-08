@@ -1,13 +1,19 @@
 package main
 
 import (
+	"Heimdall/handlers"
+	"log"
 	"net/http"
 	"time"
 )
 
 func main() {
+	store := handlers.MakeStore([]byte("your-32-byte-key-here-16-bytes"))
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", myHandler)
+	mux.HandleFunc("PUT /put/{name}", store.PutHandler)
+	mux.HandleFunc("GET /get/{name}", store.GetHandler)
+
 	s := &http.Server{
 		Addr:           ":8080",
 		Handler:        mux,
@@ -16,5 +22,5 @@ func main() {
 		MaxHeaderBytes: 1 << 20,
 	}
 
-	s.ListenAndServe()
+	log.Fatal(s.ListenAndServe())
 }
