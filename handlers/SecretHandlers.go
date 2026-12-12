@@ -61,23 +61,32 @@ func (s *Store) PutHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Store) GetHandler(w http.ResponseWriter, r *http.Request) {
+func (s *Store) GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
 		return
 	}
+
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	enc, ok := s.secrets[name]
+	s.mu.RUnlock()
+	
 	if !ok {
 		http.Error(w, "Secret not found", http.StatusNotFound)
 		return
 	}
-	decrypted, err := utils.DecryptGCM(enc, s.DEK)
+	DEK, err := utils.DecryptGCM(enc.EncryptedDEK, KEK)
+	if err != nil {
+		http.Error(w, "Failed to decrypt DEK", http.StatusInternalServerError)
+		return
+	}
+	decrypted, err := utils.DecryptGCM(enc.EncryptedSecret, DEK)
+
 	if err != nil {
 		http.Error(w, "Failed to decrypt secret", http.StatusInternalServerError)
 		return
 	}
+
 	w.Write(decrypted)
 }
