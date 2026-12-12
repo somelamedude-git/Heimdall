@@ -1,10 +1,14 @@
 package handlers
 
 import (
+	database "Heimdall/bbolt_db"
 	"Heimdall/utils"
+	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 type Secret struct {
@@ -24,7 +28,7 @@ func MakeStore(DEK []byte) *Store {
 	}
 }
 
-func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
+func PutHander(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
@@ -38,7 +42,6 @@ func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	}
 
 	plainDEK := utils.GenerateRandom(32)
-
 	encrypted, err := utils.EncryptGCM(body, plainDEK)
 	if err != nil {
 		http.Error(w, "Failed to encrypt secret", http.StatusInternalServerError)
@@ -46,18 +49,35 @@ func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	}
 
 	DEK, err := utils.EncryptGCM(plainDEK, KEK)
-
 	if err != nil {
 		http.Error(w, "Failed to encrypt DEK", http.StatusInternalServerError)
 		return
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.secrets[name] = Secret{
+	secret := Secret{
 		EncryptedDEK:    DEK,
 		EncryptedSecret: encrypted,
 	}
+
+	data, err := json.Marshal(secret)
+
+	if err != nil {
+		http.Error(w, "Failed to serialize secret", http.StatusInternalServerError)
+	}
+
+	db_error := database.DB.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
+		if err != nil {
+			return err
+		}
+
+		return b.Put([]byte(name), data)
+	})
+
+	if db_error != nil {
+		http.Error(w, "Failed to send data into the db", http.StatusInternalServerError)
+	}
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
