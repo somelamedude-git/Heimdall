@@ -22,7 +22,7 @@ func MakeStore(key []byte) *Store {
 }
 
 func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
+	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
 		return
@@ -46,7 +46,7 @@ func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Store) GetHandler(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
+	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
 		return
