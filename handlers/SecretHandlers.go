@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"sync"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -14,18 +13,6 @@ import (
 type Secret struct {
 	EncryptedDEK    []byte
 	EncryptedSecret []byte
-}
-
-type Store struct {
-	mu      sync.RWMutex
-	secrets map[string]Secret
-}
-
-func MakeStore(DEK []byte) *Store {
-	return &Store{
-		mu:      sync.RWMutex{},
-		secrets: make(map[string]Secret),
-	}
 }
 
 func PutHander(w http.ResponseWriter, r *http.Request, KEK []byte) {
@@ -63,6 +50,7 @@ func PutHander(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	if err != nil {
 		http.Error(w, "Failed to serialize secret", http.StatusInternalServerError)
+		return
 	}
 
 	db_error := database.DB.Update(func(tx *bolt.Tx) error {
@@ -76,37 +64,58 @@ func PutHander(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	if db_error != nil {
 		http.Error(w, "Failed to send data into the db", http.StatusInternalServerError)
+		return
 	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Store) GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
+func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
 		return
 	}
 
-	s.mu.RLock()
-	enc, ok := s.secrets[name]
-	s.mu.RUnlock()
+	var encrypted_DEK []byte
+	var encrypted_data []byte
 
-	if !ok {
-		http.Error(w, "Secret not found", http.StatusNotFound)
-		return
-	}
-	DEK, err := utils.DecryptGCM(enc.EncryptedDEK, KEK)
+	err := database.DB.View(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
+		if err != nil {
+			return err
+		}
+
+		data := b.Get([]byte(name))
+		var secret Secret
+
+		err = json.Unmarshal(data, &secret)
+
+		if err != nil {
+			return err
+		}
+
+		encrypted_DEK = secret.EncryptedDEK
+		encrypted_data = secret.EncryptedSecret
+		return nil
+	})
+
 	if err != nil {
-		http.Error(w, "Failed to decrypt DEK", http.StatusInternalServerError)
+		http.Error(w, "issues, will elaborate later", http.StatusInternalServerError)
 		return
 	}
-	decrypted, err := utils.DecryptGCM(enc.EncryptedSecret, DEK)
+
+	DDEK, err := utils.DecryptGCM(encrypted_DEK, KEK)
 
 	if err != nil {
-		http.Error(w, "Failed to decrypt secret", http.StatusInternalServerError)
+		http.Error(w, "Could't decrypt DEK", http.StatusInternalServerError)
 		return
 	}
 
-	w.Write(decrypted)
+	plain_data, err := utils.DecryptGCM(encrypted_data, DDEK)
+	if err != nil {
+		http.Error(w, "Failed to decrypt data", http.StatusInternalServerError)
+	}
+
+	w.Write(plain_data)
 }
