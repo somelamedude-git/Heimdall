@@ -14,6 +14,4 @@ func InitDB() {
 		log.Fatal(err)
 	}
 	DB = db
-
-	defer db.Close()
 }

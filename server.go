@@ -1,6 +1,7 @@
 package main
 
 import (
+	database "Heimdall/bbolt_db"
 	"Heimdall/handlers"
 	"log"
 	"net/http"
@@ -15,6 +16,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error loading .env file: %v", err)
 	}
+	database.InitDB()
+
+	defer database.DB.Close()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /put/{name}", func(w http.ResponseWriter, r *http.Request) {

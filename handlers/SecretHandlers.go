@@ -4,6 +4,7 @@ import (
 	database "Heimdall/bbolt_db"
 	"Heimdall/utils"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -81,17 +82,18 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	var encrypted_data []byte
 
 	err := database.DB.View(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
-		if err != nil {
-			return err
+		b := tx.Bucket([]byte("Secrets"))
+		if b == nil {
+			return fmt.Errorf("secret not found")
 		}
 
 		data := b.Get([]byte(name))
+		if data == nil {
+			return fmt.Errorf("secret not found")
+		}
+
 		var secret Secret
-
-		err = json.Unmarshal(data, &secret)
-
-		if err != nil {
+		if err := json.Unmarshal(data, &secret); err != nil {
 			return err
 		}
 
@@ -101,7 +103,11 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	})
 
 	if err != nil {
-		http.Error(w, "issues, will elaborate later", http.StatusInternalServerError)
+		if err.Error() == "secret not found" {
+			http.Error(w, "Secret not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "Failed to retrieve secret", http.StatusInternalServerError)
 		return
 	}
 
