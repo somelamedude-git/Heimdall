@@ -10,24 +10,32 @@ import (
 	"Heimdall/handlers"
 )
 
+// kek is a valid 32-byte Key-Encryption Key for tests.
+var kek = []byte("12345678901234567890123456789012")
+
 func newStore(t *testing.T) *handlers.Store {
 	t.Helper()
-	return handlers.MakeStore(validKey)
+	return handlers.MakeStore(nil)
 }
 
-func makeRouter(s *handlers.Store) *http.ServeMux {
+// makeRouter mirrors how server.go wires handlers — KEK is injected per request.
+func makeRouter(s *handlers.Store, k []byte) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("PUT /put/{name}", s.PutHandler)
-	mux.HandleFunc("GET /get/{name}", s.GetHandler)
+	mux.HandleFunc("POST /put/{name}", func(w http.ResponseWriter, r *http.Request) {
+		s.PutHandler(w, r, k)
+	})
+	mux.HandleFunc("GET /get/{name}", func(w http.ResponseWriter, r *http.Request) {
+		s.GetHandler(w, r, k)
+	})
 	return mux
 }
 
 // --- PutHandler ---
 
 func TestPutHandler_StoresSecret(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
-	req := httptest.NewRequest(http.MethodPut, "/put/mykey", bytes.NewBufferString("my-secret-value"))
+	req := httptest.NewRequest(http.MethodPost, "/put/mykey", bytes.NewBufferString("my-secret-value"))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -37,10 +45,10 @@ func TestPutHandler_StoresSecret(t *testing.T) {
 }
 
 func TestPutHandler_OverwritesExistingSecret(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
 	put := func(value string) {
-		req := httptest.NewRequest(http.MethodPut, "/put/key1", bytes.NewBufferString(value))
+		req := httptest.NewRequest(http.MethodPost, "/put/key1", bytes.NewBufferString(value))
 		mux.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	put("first-value")
@@ -57,9 +65,9 @@ func TestPutHandler_OverwritesExistingSecret(t *testing.T) {
 }
 
 func TestPutHandler_EmptyBody(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
-	req := httptest.NewRequest(http.MethodPut, "/put/emptykey", bytes.NewBufferString(""))
+	req := httptest.NewRequest(http.MethodPost, "/put/emptykey", bytes.NewBufferString(""))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -68,13 +76,36 @@ func TestPutHandler_EmptyBody(t *testing.T) {
 	}
 }
 
+func TestPutHandler_BadKEK_Returns500(t *testing.T) {
+	// A KEK that is not a valid AES key length (8 bytes) must cause EncryptGCM
+	// of the DEK to fail, returning 500 without storing anything.
+	badKEK := []byte("shortkey")
+	mux := makeRouter(newStore(t), badKEK)
+
+	req := httptest.NewRequest(http.MethodPost, "/put/x", bytes.NewBufferString("val"))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for bad KEK, got %d", w.Code)
+	}
+
+	// Nothing should have been stored — GET must return 404.
+	req = httptest.NewRequest(http.MethodGet, "/get/x", nil)
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after failed PUT, got %d", w.Code)
+	}
+}
+
 // --- GetHandler ---
 
 func TestGetHandler_ReturnsStoredSecret(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
 	secret := "super-secret-password"
-	req := httptest.NewRequest(http.MethodPut, "/put/pw", bytes.NewBufferString(secret))
+	req := httptest.NewRequest(http.MethodPost, "/put/pw", bytes.NewBufferString(secret))
 	mux.ServeHTTP(httptest.NewRecorder(), req)
 
 	req = httptest.NewRequest(http.MethodGet, "/get/pw", nil)
@@ -91,7 +122,7 @@ func TestGetHandler_ReturnsStoredSecret(t *testing.T) {
 }
 
 func TestGetHandler_NotFound(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
 	req := httptest.NewRequest(http.MethodGet, "/get/nonexistent", nil)
 	w := httptest.NewRecorder()
@@ -103,7 +134,7 @@ func TestGetHandler_NotFound(t *testing.T) {
 }
 
 func TestGetHandler_MultipleSecrets(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
 	secrets := map[string]string{
 		"alpha": "value-alpha",
@@ -111,7 +142,7 @@ func TestGetHandler_MultipleSecrets(t *testing.T) {
 		"gamma": "value-gamma",
 	}
 	for name, val := range secrets {
-		req := httptest.NewRequest(http.MethodPut, "/put/"+name, bytes.NewBufferString(val))
+		req := httptest.NewRequest(http.MethodPost, "/put/"+name, bytes.NewBufferString(val))
 		mux.ServeHTTP(httptest.NewRecorder(), req)
 	}
 
@@ -126,36 +157,31 @@ func TestGetHandler_MultipleSecrets(t *testing.T) {
 	}
 }
 
-// --- Bug: PutHandler stores nil on encryption error ---
+func TestGetHandler_WrongKEK_Returns500(t *testing.T) {
+	// Store a secret with the correct KEK, then try to retrieve it with a
+	// different KEK — DEK decryption must fail with 500.
+	store := newStore(t)
+	putMux := makeRouter(store, kek)
+	req := httptest.NewRequest(http.MethodPost, "/put/secret", bytes.NewBufferString("value"))
+	putMux.ServeHTTP(httptest.NewRecorder(), req)
 
-func TestPutHandler_InvalidKey_DoesNotStoreNil(t *testing.T) {
-	// 8-byte key will cause aes.NewCipher to fail.
-	badStore := handlers.MakeStore([]byte("shortkey"))
-	mux := makeRouter(badStore)
-
-	req := httptest.NewRequest(http.MethodPut, "/put/x", bytes.NewBufferString("val"))
+	wrongKEK := []byte("99999999999999999999999999999999")
+	getMux := makeRouter(store, wrongKEK)
+	req = httptest.NewRequest(http.MethodGet, "/get/secret", nil)
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
+	getMux.ServeHTTP(w, req)
 
 	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 for bad key, got %d", w.Code)
-	}
-
-	// A subsequent GET must return 404, not 500 from decrypting nil.
-	req = httptest.NewRequest(http.MethodGet, "/get/x", nil)
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 after failed PUT, got %d — possible nil-store bug", w.Code)
+		t.Fatalf("expected 500 when decrypting with wrong KEK, got %d", w.Code)
 	}
 }
 
 // --- Concurrency ---
 
 func TestStore_ConcurrentPutGet(t *testing.T) {
-	mux := makeRouter(newStore(t))
+	mux := makeRouter(newStore(t), kek)
 
-	req := httptest.NewRequest(http.MethodPut, "/put/concurrent", bytes.NewBufferString("initial"))
+	req := httptest.NewRequest(http.MethodPost, "/put/concurrent", bytes.NewBufferString("initial"))
 	mux.ServeHTTP(httptest.NewRecorder(), req)
 
 	done := make(chan struct{})

@@ -23,8 +23,6 @@ func TestEncryptGCM_ReturnsNonEmptyOutput(t *testing.T) {
 }
 
 func TestEncryptGCM_DifferentNonceEachCall(t *testing.T) {
-	// Two encryptions of the same plaintext must produce different ciphertexts
-	// because a fresh random nonce is generated each time.
 	ct1, err := utils.EncryptGCM([]byte("secret"), validKey)
 	if err != nil {
 		t.Fatalf("first encrypt: %v", err)
@@ -39,7 +37,6 @@ func TestEncryptGCM_DifferentNonceEachCall(t *testing.T) {
 }
 
 func TestEncryptGCM_InvalidKeyLength(t *testing.T) {
-	// AES requires 16, 24, or 32-byte keys. 8 bytes must return an error.
 	_, err := utils.EncryptGCM([]byte("data"), []byte("shortkey"))
 	if err == nil {
 		t.Fatal("expected error for invalid key length, got nil")
@@ -51,7 +48,6 @@ func TestEncryptGCM_EmptyPlaintext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error encrypting empty plaintext: %v", err)
 	}
-	// Should still produce nonce + GCM tag even for empty input.
 	if len(ct) == 0 {
 		t.Fatal("expected non-empty ciphertext for empty plaintext")
 	}
@@ -91,7 +87,6 @@ func TestDecryptGCM_TamperedCiphertext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
-	// Flip the last byte to simulate tampering.
 	ct[len(ct)-1] ^= 0xFF
 	_, err = utils.DecryptGCM(ct, validKey)
 	if err == nil {
@@ -100,7 +95,6 @@ func TestDecryptGCM_TamperedCiphertext(t *testing.T) {
 }
 
 func TestDecryptGCM_TooShortCiphertext(t *testing.T) {
-	// Anything shorter than the nonce size (12 bytes for GCM) must error.
 	_, err := utils.DecryptGCM([]byte("short"), validKey)
 	if err == nil {
 		t.Fatal("expected error for too-short ciphertext, got nil")
@@ -136,5 +130,46 @@ func TestDecryptGCM_EmptyPlaintextRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte{}) {
 		t.Fatalf("expected empty plaintext, got %q", got)
+	}
+}
+
+// --- GenerateRandom ---
+
+func TestGenerateRandom_CorrectLength(t *testing.T) {
+	for _, n := range []int{1, 16, 32, 64} {
+		b := utils.GenerateRandom(n)
+		if len(b) != n {
+			t.Errorf("GenerateRandom(%d): got length %d", n, len(b))
+		}
+	}
+}
+
+func TestGenerateRandom_ProducesUniqueValues(t *testing.T) {
+	// Two calls should virtually never produce identical output for 32 bytes.
+	a := utils.GenerateRandom(32)
+	b := utils.GenerateRandom(32)
+	if bytes.Equal(a, b) {
+		t.Fatal("GenerateRandom returned identical values on two calls")
+	}
+}
+
+func TestGenerateRandom_OnlyCharsetBytes(t *testing.T) {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789*&!@#$%^&&*()_+-=~`"
+	allowed := make(map[byte]bool, len(charset))
+	for i := 0; i < len(charset); i++ {
+		allowed[charset[i]] = true
+	}
+	b := utils.GenerateRandom(256)
+	for i, ch := range b {
+		if !allowed[ch] {
+			t.Fatalf("GenerateRandom produced unexpected byte %q at index %d", ch, i)
+		}
+	}
+}
+
+func TestGenerateRandom_ZeroLength(t *testing.T) {
+	b := utils.GenerateRandom(0)
+	if len(b) != 0 {
+		t.Fatalf("expected empty slice for length 0, got %d bytes", len(b))
 	}
 }
