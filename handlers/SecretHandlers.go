@@ -37,11 +37,11 @@ func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	encrypted, err := utils.EncryptGCM(body, s.key)
-	s.secrets[name] = encrypted
 	if err != nil {
 		http.Error(w, "Failed to encrypt secret", http.StatusInternalServerError)
 		return
 	}
+	s.secrets[name] = encrypted
 	w.WriteHeader(http.StatusNoContent)
 }
 

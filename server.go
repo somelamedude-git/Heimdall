@@ -8,7 +8,7 @@ import (
 )
 
 func main() {
-	store := handlers.MakeStore([]byte("your-32-byte-key-here-16-bytes"))
+	store := handlers.MakeStore([]byte("your-32-byte-key-here-16-bytes-more-more-more"))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /put/{name}", store.PutHandler)
