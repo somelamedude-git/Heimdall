@@ -7,21 +7,24 @@ import (
 	"sync"
 )
 
+type Secret struct {
+	EncryptedDEK    []byte
+	EncryptedSecret []byte
+}
+
 type Store struct {
 	mu      sync.RWMutex
-	secrets map[string][]byte
-	DEK     []byte
+	secrets map[string]Secret
 }
 
 func MakeStore(DEK []byte) *Store {
 	return &Store{
 		mu:      sync.RWMutex{},
-		secrets: make(map[string][]byte),
-		DEK:     DEK, // using a DEK, will be encrypted with KEK
+		secrets: make(map[string]Secret),
 	}
 }
 
-func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
+func (s *Store) PutHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
@@ -34,14 +37,27 @@ func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	encrypted, err := utils.EncryptGCM(body, s.DEK)
+	plainDEK := utils.GenerateRandom(32)
+
+	encrypted, err := utils.EncryptGCM(body, plainDEK)
 	if err != nil {
 		http.Error(w, "Failed to encrypt secret", http.StatusInternalServerError)
 		return
 	}
-	s.secrets[name] = encrypted
+
+	DEK, err := utils.EncryptGCM(plainDEK, KEK)
+
+	if err != nil {
+		http.Error(w, "Failed to encrypt DEK", http.StatusInternalServerError)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.secrets[name] = Secret{
+		EncryptedDEK:    DEK,
+		EncryptedSecret: encrypted,
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
