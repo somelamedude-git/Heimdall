@@ -5,9 +5,15 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 func main() {
+	err := godotenv.Load()
+	if err != nil {
+		log.Fatalf("Error loading .env file: %v", err)
+	}
 	store := handlers.MakeStore([]byte("your-32-byte-key-here-16-bytes-more-more-more"))
 
 	mux := http.NewServeMux()

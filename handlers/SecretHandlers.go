@@ -10,14 +10,14 @@ import (
 type Store struct {
 	mu      sync.RWMutex
 	secrets map[string][]byte
-	key     []byte
+	DEK     []byte
 }
 
-func MakeStore(key []byte) *Store {
+func MakeStore(DEK []byte) *Store {
 	return &Store{
 		mu:      sync.RWMutex{},
 		secrets: make(map[string][]byte),
-		key:     key,
+		DEK:     DEK, // using a DEK, will be encrypted with KEK
 	}
 }
 
@@ -36,7 +36,7 @@ func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	encrypted, err := utils.EncryptGCM(body, s.key)
+	encrypted, err := utils.EncryptGCM(body, s.DEK)
 	if err != nil {
 		http.Error(w, "Failed to encrypt secret", http.StatusInternalServerError)
 		return
@@ -58,7 +58,7 @@ func (s *Store) GetHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Secret not found", http.StatusNotFound)
 		return
 	}
-	decrypted, err := utils.DecryptGCM(enc, s.key)
+	decrypted, err := utils.DecryptGCM(enc, s.DEK)
 	if err != nil {
 		http.Error(w, "Failed to decrypt secret", http.StatusInternalServerError)
 		return
