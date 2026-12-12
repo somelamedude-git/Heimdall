@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"time"
+
 	"github.com/joho/godotenv"
 )
 
@@ -22,7 +23,11 @@ func main() {
 		KEK := []byte(os.Getenv("KEK"))
 		store.PutHandler(w, r, KEK)
 	})
-	mux.HandleFunc("GET /get/{name}", store.GetHandler)
+
+	mux.HandleFunc("GET /get/{name}", func(w http.ResponseWriter, r *http.Request) {
+		KEK := []byte(os.Getenv("KEK"))
+		store.GetHandler(w, r, KEK)
+	})
 
 	s := &http.Server{
 		Addr:           ":8080",

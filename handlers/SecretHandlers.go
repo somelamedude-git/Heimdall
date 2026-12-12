@@ -24,7 +24,7 @@ func MakeStore(DEK []byte) *Store {
 	}
 }
 
-func (s *Store) PutHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
+func (s *Store) PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
@@ -61,7 +61,7 @@ func (s *Store) PutHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Store) GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
+func (s *Store) GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
@@ -71,7 +71,7 @@ func (s *Store) GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) 
 	s.mu.RLock()
 	enc, ok := s.secrets[name]
 	s.mu.RUnlock()
-	
+
 	if !ok {
 		http.Error(w, "Secret not found", http.StatusNotFound)
 		return
