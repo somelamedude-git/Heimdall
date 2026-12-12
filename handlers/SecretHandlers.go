@@ -15,7 +15,7 @@ type Secret struct {
 	EncryptedSecret []byte
 }
 
-func PutHander(w http.ResponseWriter, r *http.Request, KEK []byte) {
+func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
