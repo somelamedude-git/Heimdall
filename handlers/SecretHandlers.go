@@ -121,6 +121,7 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	plain_data, err := utils.DecryptGCM(encrypted_data, DDEK)
 	if err != nil {
 		http.Error(w, "Failed to decrypt data", http.StatusInternalServerError)
+		return
 	}
 
 	w.Write(plain_data)
