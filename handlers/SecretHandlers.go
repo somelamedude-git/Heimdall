@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -30,16 +31,38 @@ var (
 	errBadVersionKey   = errors.New("invalid version key")
 )
 
+const maxBodySize = 64 * 1024 // 64 KB
+const maxNameLen = 128
+
+var validName = regexp.MustCompile(`^[a-zA-Z0-9\-_./]+$`)
+
+func validateName(name string) (string, int) {
+	if name == "" {
+		return "Missing name parameter", http.StatusBadRequest
+	}
+	if len(name) > maxNameLen {
+		return fmt.Sprintf("Name exceeds maximum length of %d characters", maxNameLen), http.StatusBadRequest
+	}
+	if !validName.MatchString(name) {
+		return "Name contains invalid characters (allowed: a-z A-Z 0-9 - _ . /)", http.StatusBadRequest
+	}
+	return "", 0
+}
+
 func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
-	if name == "" {
-		http.Error(w, "Missing name parameter", http.StatusBadRequest)
+	if msg, status := validateName(name); msg != "" {
+		http.Error(w, msg, status)
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusInternalServerError)
+		if err.Error() == "http: request body too large" {
+			http.Error(w, "Request body exceeds 64 KB limit", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Failed to read request body", http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -105,8 +128,8 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
-	if name == "" {
-		http.Error(w, "Missing name parameter", http.StatusBadRequest)
+	if msg, status := validateName(name); msg != "" {
+		http.Error(w, msg, status)
 		return
 	}
 
@@ -149,8 +172,9 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 				return errNoVersions
 			}
 			var s Secret
+
 			if err := json.Unmarshal(data, &s); err != nil {
-				return fmt.Errorf("failed to parse secret: %w", err)
+				return fmt.Errorf("corrupt record: %w", err)
 			}
 			if s.Tombstone {
 				return errTombstoned
@@ -164,7 +188,7 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 		var secret Secret
 		if err := json.Unmarshal(data, &secret); err != nil {
-			return fmt.Errorf("failed to parse secret: %w", err)
+			return fmt.Errorf("corrupt record: %w", err)
 		}
 
 		encryptedDEK = secret.EncryptedDEK
@@ -173,10 +197,10 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	})
 
 	if err != nil {
-		switch err {
-		case errNotFound, errNoVersions, errVersionNotFound:
+		switch {
+		case errors.Is(err, errNotFound), errors.Is(err, errNoVersions), errors.Is(err, errVersionNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
-		case errTombstoned:
+		case errors.Is(err, errTombstoned):
 			http.Error(w, err.Error(), http.StatusGone)
 		default:
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -201,8 +225,8 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if name == "" {
-		http.Error(w, "Missing secret name", http.StatusBadRequest)
+	if msg, status := validateName(name); msg != "" {
+		http.Error(w, msg, status)
 		return
 	}
 
@@ -252,11 +276,9 @@ func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		switch err {
-		case errNotFound, errNoVersions, errVersionNotFound:
+		switch {
+		case errors.Is(err, errNotFound), errors.Is(err, errNoVersions), errors.Is(err, errVersionNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
-		case errBadVersionKey:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
 		default:
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 		}
@@ -268,8 +290,8 @@ func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 
 func DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if name == "" {
-		http.Error(w, "Missing secret name", http.StatusBadRequest)
+	if msg, status := validateName(name); msg != "" {
+		http.Error(w, msg, status)
 		return
 	}
 
@@ -311,8 +333,8 @@ func DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		switch err {
-		case errNotFound:
+		switch {
+		case errors.Is(err, errNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
 		default:
 			http.Error(w, "Internal server error", http.StatusInternalServerError)

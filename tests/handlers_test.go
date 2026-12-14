@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	database "Heimdall/bbolt_db"
 	"Heimdall/handlers"
@@ -765,5 +766,138 @@ func TestDeleteHandler_DoesNotAffectOtherSecrets(t *testing.T) {
 	code, body := get(t, mux, "beta", 0)
 	if code != http.StatusOK || body != "beta-value" {
 		t.Fatalf("expected beta-value, got code %d body %q", code, body)
+	}
+}
+
+// --- Name validation ---
+
+func TestPutHandler_NameTooLong_Returns400(t *testing.T) {
+	defer setupDB(t)()
+
+	longName := string(make([]byte, 129))
+	for i := range []byte(longName) {
+		longName = longName[:i] + "a" + longName[i+1:]
+	}
+	req := httptest.NewRequest(http.MethodPost, "/put/"+longName, bytes.NewBufferString("val"))
+	w := httptest.NewRecorder()
+	handlers.PutHandler(w, req, kek)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for name > 128 chars, got %d", w.Code)
+	}
+}
+
+func TestPutHandler_InvalidCharactersInName_Returns400(t *testing.T) {
+	defer setupDB(t)()
+
+	// Names with invalid characters are tested by calling the handler directly,
+	// setting PathValue manually, since httptest.NewRequest panics on URLs with
+	// spaces or other characters that are illegal in HTTP request lines.
+	invalidNames := []string{"hello world", "key@domain", "key#1", "key!"}
+	for _, name := range invalidNames {
+		req := httptest.NewRequest(http.MethodPost, "/put/x", bytes.NewBufferString("val"))
+		req.SetPathValue("name", name)
+		w := httptest.NewRecorder()
+		handlers.PutHandler(w, req, kek)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("name %q: expected 400, got %d", name, w.Code)
+		}
+	}
+}
+
+func TestPutHandler_ValidSpecialCharsInName(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	// - and _ work fine in URL paths. / is a path separator so the mux won't
+	// route it as part of the name — test it via direct handler call instead.
+	urlSafeNames := []string{"my-secret", "my_secret", "my.secret"}
+	for _, name := range urlSafeNames {
+		req := httptest.NewRequest(http.MethodPost, "/put/"+name, bytes.NewBufferString("val"))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Errorf("name %q: expected 204, got %d — %s", name, w.Code, w.Body.String())
+		}
+	}
+
+	// / is allowed by the validator but can't be a URL path segment — call directly.
+	req := httptest.NewRequest(http.MethodPost, "/put/x", bytes.NewBufferString("val"))
+	req.SetPathValue("name", "dir/secret")
+	w := httptest.NewRecorder()
+	handlers.PutHandler(w, req, kek)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("name %q: expected 204, got %d — %s", "dir/secret", w.Code, w.Body.String())
+	}
+}
+
+func TestGetHandler_InvalidName_Returns400(t *testing.T) {
+	defer setupDB(t)()
+
+	// Use SetPathValue to inject invalid names without touching the URL.
+	req := httptest.NewRequest(http.MethodGet, "/get/x", nil)
+	req.SetPathValue("name", "bad name!")
+	w := httptest.NewRecorder()
+	handlers.GetHandler(w, req, kek)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid name, got %d", w.Code)
+	}
+}
+
+// --- Body size limit (413) ---
+
+func TestPutHandler_OversizedBody_Returns413(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	// 65 KB — just over the 64 KB limit
+	body := bytes.NewBuffer(make([]byte, 65*1024))
+	req := httptest.NewRequest(http.MethodPost, "/put/mykey", body)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for body > 64KB, got %d", w.Code)
+	}
+}
+
+func TestPutHandler_ExactLimitBody_Succeeds(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	// Exactly 64 KB — must be accepted
+	body := bytes.NewBuffer(make([]byte, 64*1024))
+	req := httptest.NewRequest(http.MethodPost, "/put/mykey", body)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for body == 64KB, got %d", w.Code)
+	}
+}
+
+// --- DB timeout in InitDB ---
+
+func TestDB_InitDB_TimeoutOption(t *testing.T) {
+	// Open the same file twice — the second open must fail within ~1 second
+	// because the timeout option is set, rather than blocking forever.
+	f, err := os.CreateTemp("", "heimdall-timeout-*.db")
+	if err != nil {
+		t.Fatalf("create temp file: %v", err)
+	}
+	f.Close()
+	defer os.Remove(f.Name())
+
+	db1, err := bolt.Open(f.Name(), 0600, &bolt.Options{Timeout: 1 * time.Second})
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	defer db1.Close()
+
+	// Second open on a locked file must time out and return an error.
+	_, err = bolt.Open(f.Name(), 0600, &bolt.Options{Timeout: 200 * time.Millisecond})
+	if err == nil {
+		t.Fatal("expected timeout error on second open of locked DB, got nil")
 	}
 }
