@@ -446,3 +446,189 @@ func TestConcurrent_50PutsAllVersionsExistOnce(t *testing.T) {
 		t.Errorf("version %d should not exist, got %d", n+1, code)
 	}
 }
+
+// --- DestroyHandler ---
+
+// destroy is a helper that sends a DESTROY request, optionally with ?version=N.
+func destroy(t *testing.T, mux *http.ServeMux, name string, version int) (int, string) {
+	t.Helper()
+	url := "/delete/" + name
+	if version > 0 {
+		url += fmt.Sprintf("?version=%d", version)
+	}
+	req := httptest.NewRequest("DESTROY", url, nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	body, _ := io.ReadAll(w.Body)
+	return w.Code, string(body)
+}
+
+// makeFullRouter adds the DESTROY route alongside PUT and GET.
+func makeFullRouter(k []byte) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /put/{name}", func(w http.ResponseWriter, r *http.Request) {
+		handlers.PutHandler(w, r, k)
+	})
+	mux.HandleFunc("GET /get/{name}", func(w http.ResponseWriter, r *http.Request) {
+		handlers.GetHandler(w, r, k)
+	})
+	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
+	return mux
+}
+
+func TestDestroyHandler_DeletesLatestVersion(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")
+	put(t, mux, "mykey", "v2")
+
+	// Destroy latest (no version param) — should delete v2.
+	code, body := destroy(t, mux, "mykey", 0)
+	if code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d — %s", code, body)
+	}
+
+	// v2 is gone — latest is now v1.
+	code, got := get(t, mux, "mykey", 0)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 for v1 after deleting v2, got %d — %s", code, got)
+	}
+	if got != "v1" {
+		t.Fatalf("expected %q, got %q", "v1", got)
+	}
+}
+
+func TestDestroyHandler_DeletesSpecificVersion(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")
+	put(t, mux, "mykey", "v2")
+	put(t, mux, "mykey", "v3")
+
+	// Delete version 2 specifically.
+	code, body := destroy(t, mux, "mykey", 2)
+	if code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d — %s", code, body)
+	}
+
+	// v2 must be gone.
+	code, _ = get(t, mux, "mykey", 2)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted v2, got %d", code)
+	}
+
+	// v1 and v3 must still be intact.
+	if code, got := get(t, mux, "mykey", 1); code != http.StatusOK || got != "v1" {
+		t.Errorf("v1: expected %q, got %q (code %d)", "v1", got, code)
+	}
+	if code, got := get(t, mux, "mykey", 3); code != http.StatusOK || got != "v3" {
+		t.Errorf("v3: expected %q, got %q (code %d)", "v3", got, code)
+	}
+}
+
+func TestDestroyHandler_NonExistentSecret_Returns404(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	code, _ := destroy(t, mux, "doesnotexist", 0)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing secret, got %d", code)
+	}
+}
+
+func TestDestroyHandler_NonExistentVersion_Returns404(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")
+
+	code, _ := destroy(t, mux, "mykey", 99)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing version, got %d", code)
+	}
+}
+
+func TestDestroyHandler_InvalidVersion_Returns400(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")
+
+	req := httptest.NewRequest("DESTROY", "/delete/mykey?version=notanumber", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid version, got %d", w.Code)
+	}
+}
+
+func TestDestroyHandler_MissingName_Returns400(t *testing.T) {
+	defer setupDB(t)()
+
+	// Route won't match without a name, so we call the handler directly.
+	req := httptest.NewRequest("DESTROY", "/delete/", nil)
+	w := httptest.NewRecorder()
+	handlers.DestroyHandler(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing name, got %d", w.Code)
+	}
+}
+
+func TestDestroyHandler_AllVersionsDeletedThenGetReturns404(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "only")
+
+	// Delete the only version.
+	code, body := destroy(t, mux, "mykey", 1)
+	if code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d — %s", code, body)
+	}
+
+	// GET with no version must return 404 — no versions left.
+	code, _ = get(t, mux, "mykey", 0)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 after deleting all versions, got %d", code)
+	}
+}
+
+func TestDestroyHandler_DoesNotAffectOtherSecrets(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "alpha", "alpha-value")
+	put(t, mux, "beta", "beta-value")
+
+	// Destroy alpha entirely.
+	destroy(t, mux, "alpha", 1)
+
+	// beta must be untouched.
+	code, got := get(t, mux, "beta", 0)
+	if code != http.StatusOK {
+		t.Fatalf("expected beta to survive, got %d", code)
+	}
+	if got != "beta-value" {
+		t.Fatalf("expected %q, got %q", "beta-value", got)
+	}
+}
+
+func TestDestroyHandler_ZeroVersionParam_Returns400(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")
+
+	// version=0 is explicitly invalid per the handler (parsed == 0 check).
+	req := httptest.NewRequest("DESTROY", "/delete/mykey?version=0", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for version=0, got %d", w.Code)
+	}
+}
