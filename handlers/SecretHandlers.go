@@ -3,6 +3,7 @@ package handlers
 import (
 	database "Heimdall/bbolt_db"
 	"Heimdall/utils"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,14 +32,16 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	plainDEK := utils.GenerateRandom(32)
 	encrypted, err := utils.EncryptGCM(body, plainDEK)
+
 	if err != nil {
-		http.Error(w, "Failed to encrypt secret", http.StatusInternalServerError)
+		http.Error(w, "failed to encrypt data", http.StatusInternalServerError)
 		return
 	}
 
 	DEK, err := utils.EncryptGCM(plainDEK, KEK)
+
 	if err != nil {
-		http.Error(w, "Failed to encrypt DEK", http.StatusInternalServerError)
+		http.Error(w, "Couldn't encrypt DEK", http.StatusInternalServerError)
 		return
 	}
 
@@ -49,22 +52,38 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	data, err := json.Marshal(secret)
 
-	if err != nil {
-		http.Error(w, "Failed to serialize secret", http.StatusInternalServerError)
-		return
-	}
+	err = database.DB.Update(func(tx *bolt.Tx) error {
+		secrets, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
 
-	db_error := database.DB.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
 		if err != nil {
 			return err
 		}
 
-		return b.Put([]byte(name), data)
+		target, err := secrets.CreateBucketIfNotExists([]byte(name))
+
+		if err != nil {
+			return err
+		}
+
+		cursor := target.Cursor()
+		key, _ := cursor.Last()
+
+		var version uint64
+
+		if key != nil {
+			version = binary.BigEndian.Uint64(key)
+		}
+
+		version++
+
+		newKey := make([]byte, 8)
+		binary.BigEndian.PutUint64(newKey, version)
+
+		return target.Put(newKey, data)
 	})
 
-	if db_error != nil {
-		http.Error(w, "Failed to send data into the db", http.StatusInternalServerError)
+	if err != nil {
+		http.Error(w, "Error updating database", http.StatusInternalServerError)
 		return
 	}
 
