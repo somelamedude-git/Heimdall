@@ -116,10 +116,10 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	var encryptedDEK []byte
 
 	err := database.DB.View(func(tx *bolt.Tx) error {
-		secrets := tx.Bucket([]byte("secrets"))
+		secrets := tx.Bucket([]byte("Secrets"))
 
 		if secrets == nil {
-			return fmt.Errorf("database not created")
+			return fmt.Errorf("secret not found")
 		}
 
 		target := secrets.Bucket([]byte(name))

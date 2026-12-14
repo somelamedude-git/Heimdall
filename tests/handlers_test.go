@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -51,6 +52,31 @@ func makeRouter(k []byte) *http.ServeMux {
 	return mux
 }
 
+// put is a helper that stores a secret and asserts 204.
+func put(t *testing.T, mux *http.ServeMux, name, value string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/put/"+name, bytes.NewBufferString(value))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("PUT %q: expected 204, got %d — %s", name, w.Code, w.Body.String())
+	}
+}
+
+// get is a helper that retrieves a secret, optionally with ?version=N.
+func get(t *testing.T, mux *http.ServeMux, name string, version int) (int, string) {
+	t.Helper()
+	url := "/get/" + name
+	if version > 0 {
+		url += fmt.Sprintf("?version=%d", version)
+	}
+	req := httptest.NewRequest(http.MethodGet, url, nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	body, _ := io.ReadAll(w.Body)
+	return w.Code, string(body)
+}
+
 // --- PutHandler ---
 
 func TestPutHandler_StoresSecret(t *testing.T) {
@@ -63,27 +89,6 @@ func TestPutHandler_StoresSecret(t *testing.T) {
 
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("expected 204, got %d — body: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestPutHandler_OverwritesExistingSecret(t *testing.T) {
-	defer setupDB(t)()
-	mux := makeRouter(kek)
-
-	put := func(value string) {
-		req := httptest.NewRequest(http.MethodPost, "/put/key1", bytes.NewBufferString(value))
-		mux.ServeHTTP(httptest.NewRecorder(), req)
-	}
-	put("first-value")
-	put("second-value")
-
-	req := httptest.NewRequest(http.MethodGet, "/get/key1", nil)
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	got, _ := io.ReadAll(w.Body)
-	if string(got) != "second-value" {
-		t.Fatalf("expected %q, got %q", "second-value", string(got))
 	}
 }
 
@@ -102,7 +107,6 @@ func TestPutHandler_EmptyBody(t *testing.T) {
 
 func TestPutHandler_BadKEK_Returns500(t *testing.T) {
 	defer setupDB(t)()
-	// 8-byte key is not a valid AES key — DEK encryption must fail.
 	mux := makeRouter([]byte("shortkey"))
 
 	req := httptest.NewRequest(http.MethodPost, "/put/x", bytes.NewBufferString("val"))
@@ -120,20 +124,14 @@ func TestGetHandler_ReturnsStoredSecret(t *testing.T) {
 	defer setupDB(t)()
 	mux := makeRouter(kek)
 
-	secret := "super-secret-password"
-	req := httptest.NewRequest(http.MethodPost, "/put/pw", bytes.NewBufferString(secret))
-	mux.ServeHTTP(httptest.NewRecorder(), req)
+	put(t, mux, "pw", "super-secret-password")
+	code, body := get(t, mux, "pw", 0)
 
-	req = httptest.NewRequest(http.MethodGet, "/get/pw", nil)
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d — body: %s", w.Code, w.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d — body: %s", code, body)
 	}
-	got, _ := io.ReadAll(w.Body)
-	if string(got) != secret {
-		t.Fatalf("expected %q, got %q", secret, string(got))
+	if body != "super-secret-password" {
+		t.Fatalf("expected %q, got %q", "super-secret-password", body)
 	}
 }
 
@@ -141,12 +139,9 @@ func TestGetHandler_NotFound_Returns404(t *testing.T) {
 	defer setupDB(t)()
 	mux := makeRouter(kek)
 
-	req := httptest.NewRequest(http.MethodGet, "/get/nonexistent", nil)
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for missing key, got %d — body: %s", w.Code, w.Body.String())
+	code, _ := get(t, mux, "nonexistent", 0)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing key, got %d", code)
 	}
 }
 
@@ -160,17 +155,16 @@ func TestGetHandler_MultipleSecrets(t *testing.T) {
 		"gamma": "value-gamma",
 	}
 	for name, val := range secrets {
-		req := httptest.NewRequest(http.MethodPost, "/put/"+name, bytes.NewBufferString(val))
-		mux.ServeHTTP(httptest.NewRecorder(), req)
+		put(t, mux, name, val)
 	}
-
 	for name, want := range secrets {
-		req := httptest.NewRequest(http.MethodGet, "/get/"+name, nil)
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, req)
-		got, _ := io.ReadAll(w.Body)
-		if string(got) != want {
-			t.Errorf("key %q: expected %q, got %q", name, want, string(got))
+		code, got := get(t, mux, name, 0)
+		if code != http.StatusOK {
+			t.Errorf("key %q: expected 200, got %d", name, code)
+			continue
+		}
+		if got != want {
+			t.Errorf("key %q: expected %q, got %q", name, want, got)
 		}
 	}
 }
@@ -178,19 +172,134 @@ func TestGetHandler_MultipleSecrets(t *testing.T) {
 func TestGetHandler_WrongKEK_Returns500(t *testing.T) {
 	defer setupDB(t)()
 
-	// Store with the correct KEK.
 	putMux := makeRouter(kek)
-	req := httptest.NewRequest(http.MethodPost, "/put/secret", bytes.NewBufferString("value"))
-	putMux.ServeHTTP(httptest.NewRecorder(), req)
+	put(t, putMux, "secret", "value")
 
-	// Retrieve with a different KEK — DEK decryption must fail.
 	getMux := makeRouter([]byte("99999999999999999999999999999999"))
-	req = httptest.NewRequest(http.MethodGet, "/get/secret", nil)
-	w := httptest.NewRecorder()
-	getMux.ServeHTTP(w, req)
+	code, _ := get(t, getMux, "secret", 0)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when decrypting with wrong KEK, got %d", code)
+	}
+}
 
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 when decrypting with wrong KEK, got %d", w.Code)
+// --- Versioning ---
+
+func TestVersioning_EachPutIncrementsVersion(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "mykey", "v1")
+	put(t, mux, "mykey", "v2")
+	put(t, mux, "mykey", "v3")
+
+	// Latest (no version param) should return v3.
+	code, body := get(t, mux, "mykey", 0)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d — %s", code, body)
+	}
+	if body != "v3" {
+		t.Fatalf("expected latest to be %q, got %q", "v3", body)
+	}
+}
+
+func TestVersioning_GetSpecificVersion(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "mykey", "first")
+	put(t, mux, "mykey", "second")
+	put(t, mux, "mykey", "third")
+
+	cases := []struct {
+		version int
+		want    string
+	}{
+		{1, "first"},
+		{2, "second"},
+		{3, "third"},
+	}
+
+	for _, tc := range cases {
+		code, body := get(t, mux, "mykey", tc.version)
+		if code != http.StatusOK {
+			t.Errorf("version %d: expected 200, got %d — %s", tc.version, code, body)
+			continue
+		}
+		if body != tc.want {
+			t.Errorf("version %d: expected %q, got %q", tc.version, tc.want, body)
+		}
+	}
+}
+
+func TestVersioning_GetNonExistentVersion_Returns404(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "mykey", "only-version")
+
+	// Version 99 was never stored.
+	code, _ := get(t, mux, "mykey", 99)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-existent version, got %d", code)
+	}
+}
+
+func TestVersioning_InvalidVersionParam_Returns400(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "mykey", "value")
+
+	req := httptest.NewRequest(http.MethodGet, "/get/mykey?version=notanumber", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid version, got %d", w.Code)
+	}
+}
+
+func TestVersioning_DifferentKeysDontShareVersions(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	// Store two versions for "alpha", one for "beta".
+	put(t, mux, "alpha", "alpha-v1")
+	put(t, mux, "alpha", "alpha-v2")
+	put(t, mux, "beta", "beta-v1")
+
+	// beta's version 1 must be its first entry, not alpha's.
+	code, body := get(t, mux, "beta", 1)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d — %s", code, body)
+	}
+	if body != "beta-v1" {
+		t.Fatalf("expected %q, got %q", "beta-v1", body)
+	}
+
+	// alpha version 1 must still be its own first entry.
+	code, body = get(t, mux, "alpha", 1)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d — %s", code, body)
+	}
+	if body != "alpha-v1" {
+		t.Fatalf("expected %q, got %q", "alpha-v1", body)
+	}
+}
+
+func TestVersioning_VersionsStartAtOne(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "mykey", "first")
+
+	// First version must be accessible as ?version=1.
+	code, body := get(t, mux, "mykey", 1)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d — %s", code, body)
+	}
+	if body != "first" {
+		t.Fatalf("expected %q, got %q", "first", body)
 	}
 }
 
@@ -200,19 +309,15 @@ func TestStore_ConcurrentPutGet(t *testing.T) {
 	defer setupDB(t)()
 	mux := makeRouter(kek)
 
-	// Seed a value first.
-	req := httptest.NewRequest(http.MethodPost, "/put/concurrent", bytes.NewBufferString("initial"))
-	mux.ServeHTTP(httptest.NewRecorder(), req)
+	put(t, mux, "concurrent", "initial")
 
 	done := make(chan struct{})
 	for i := 0; i < 20; i++ {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			req := httptest.NewRequest(http.MethodGet, "/get/concurrent", nil)
-			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, req)
-			if w.Code != http.StatusOK {
-				t.Errorf("concurrent GET: expected 200, got %d", w.Code)
+			code, body := get(t, mux, "concurrent", 0)
+			if code != http.StatusOK {
+				t.Errorf("concurrent GET: expected 200, got %d — %s", code, body)
 			}
 		}()
 	}
@@ -221,11 +326,32 @@ func TestStore_ConcurrentPutGet(t *testing.T) {
 	}
 }
 
+func TestStore_ConcurrentPuts(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	// 10 concurrent PUTs to the same key — all must succeed without data races.
+	done := make(chan struct{})
+	for i := 0; i < 10; i++ {
+		val := fmt.Sprintf("value-%d", i)
+		go func(v string) {
+			defer func() { done <- struct{}{} }()
+			req := httptest.NewRequest(http.MethodPost, "/put/concurrent-write", bytes.NewBufferString(v))
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Errorf("concurrent PUT: expected 204, got %d", w.Code)
+			}
+		}(val)
+	}
+	for i := 0; i < 10; i++ {
+		<-done
+	}
+}
+
 // --- Persistence ---
 
 func TestPutHandler_PersistsAcrossDBReopen(t *testing.T) {
-	// Open a temp DB, store a secret, close it, reopen it, and verify the
-	// secret is still there — confirming bbolt persistence works end-to-end.
 	f, err := os.CreateTemp("", "heimdall-persist-*.db")
 	if err != nil {
 		t.Fatalf("create temp file: %v", err)
@@ -233,18 +359,16 @@ func TestPutHandler_PersistsAcrossDBReopen(t *testing.T) {
 	f.Close()
 	defer os.Remove(f.Name())
 
-	// Write
+	// Write with db1.
 	db1, err := bolt.Open(f.Name(), 0600, nil)
 	if err != nil {
 		t.Fatalf("open db1: %v", err)
 	}
 	database.DB = db1
-	mux := makeRouter(kek)
-	req := httptest.NewRequest(http.MethodPost, "/put/persist-key", bytes.NewBufferString("persist-value"))
-	mux.ServeHTTP(httptest.NewRecorder(), req)
+	put(t, makeRouter(kek), "persist-key", "persist-value")
 	db1.Close()
 
-	// Reopen and read
+	// Reopen and read with db2.
 	db2, err := bolt.Open(f.Name(), 0600, nil)
 	if err != nil {
 		t.Fatalf("open db2: %v", err)
@@ -252,16 +376,73 @@ func TestPutHandler_PersistsAcrossDBReopen(t *testing.T) {
 	database.DB = db2
 	defer db2.Close()
 
-	mux2 := makeRouter(kek)
-	req = httptest.NewRequest(http.MethodGet, "/get/persist-key", nil)
-	w := httptest.NewRecorder()
-	mux2.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 after reopen, got %d — body: %s", w.Code, w.Body.String())
+	code, body := get(t, makeRouter(kek), "persist-key", 0)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 after reopen, got %d — %s", code, body)
 	}
-	got, _ := io.ReadAll(w.Body)
-	if string(got) != "persist-value" {
-		t.Fatalf("expected %q after reopen, got %q", "persist-value", string(got))
+	if body != "persist-value" {
+		t.Fatalf("expected %q after reopen, got %q", "persist-value", body)
+	}
+}
+
+// TestConcurrent_50PutsAllVersionsExistOnce spawns 50 goroutines that all PUT
+// to the same secret name concurrently, then verifies:
+//   - exactly 50 versions exist (1–50), no gaps, no duplicates
+//   - each submitted value appears exactly once across all versions
+//   - the -race detector finds no data races
+func TestConcurrent_50PutsAllVersionsExistOnce(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	const n = 50
+
+	// Each goroutine stores a unique, identifiable value.
+	// Using "value-i" means we can verify each one appears exactly once.
+	wg := make(chan struct{}, n)
+	for i := 1; i <= n; i++ {
+		val := fmt.Sprintf("value-%d", i)
+		go func(v string) {
+			defer func() { wg <- struct{}{} }()
+			req := httptest.NewRequest(http.MethodPost, "/put/shared-key", bytes.NewBufferString(v))
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Errorf("concurrent PUT %q: expected 204, got %d — %s", v, w.Code, w.Body.String())
+			}
+		}(val)
+	}
+	for i := 0; i < n; i++ {
+		<-wg
+	}
+
+	// Collect every version from 1 to 50.
+	seen := make(map[string]int) // value → how many times it appeared
+	for version := 1; version <= n; version++ {
+		code, body := get(t, mux, "shared-key", version)
+		if code != http.StatusOK {
+			t.Errorf("version %d: expected 200, got %d — %s", version, code, body)
+			continue
+		}
+		seen[body]++
+	}
+
+	// Every value must appear exactly once.
+	for i := 1; i <= n; i++ {
+		val := fmt.Sprintf("value-%d", i)
+		count := seen[val]
+		if count != 1 {
+			t.Errorf("value %q appeared %d times (expected exactly 1)", val, count)
+		}
+	}
+
+	// Total distinct values must equal n — no extra or missing entries.
+	if len(seen) != n {
+		t.Errorf("expected %d distinct values, got %d", n, len(seen))
+	}
+
+	// Version n+1 must not exist — no phantom writes.
+	code, _ := get(t, mux, "shared-key", n+1)
+	if code != http.StatusNotFound {
+		t.Errorf("version %d should not exist, got %d", n+1, code)
 	}
 }
