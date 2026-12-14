@@ -19,8 +19,16 @@ type Secret struct {
 	EncryptedDEK    []byte
 	EncryptedSecret []byte
 	Tombstone       bool
-	createdAt       time.Time
+	CreatedAt       time.Time
 }
+
+var (
+	errNotFound        = errors.New("secret not found")
+	errVersionNotFound = errors.New("version not found")
+	errTombstoned      = errors.New("secret has been deleted")
+	errNoVersions      = errors.New("no versions found")
+	errBadVersionKey   = errors.New("invalid version key")
+)
 
 func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
@@ -37,16 +45,14 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	plainDEK := utils.GenerateRandom(32)
 	encrypted, err := utils.EncryptGCM(body, plainDEK)
-
 	if err != nil {
-		http.Error(w, "failed to encrypt data", http.StatusInternalServerError)
+		http.Error(w, "Failed to encrypt data", http.StatusInternalServerError)
 		return
 	}
 
 	DEK, err := utils.EncryptGCM(plainDEK, KEK)
-
 	if err != nil {
-		http.Error(w, "Couldn't encrypt DEK", http.StatusInternalServerError)
+		http.Error(w, "Failed to encrypt DEK", http.StatusInternalServerError)
 		return
 	}
 
@@ -54,20 +60,22 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 		EncryptedDEK:    DEK,
 		EncryptedSecret: encrypted,
 		Tombstone:       false,
-		createdAt:       time.Now(),
+		CreatedAt:       time.Now(),
 	}
 
 	data, err := json.Marshal(secret)
+	if err != nil {
+		http.Error(w, "Failed to serialize secret", http.StatusInternalServerError)
+		return
+	}
 
 	err = database.DB.Update(func(tx *bolt.Tx) error {
 		secrets, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
-
 		if err != nil {
 			return err
 		}
 
 		target, err := secrets.CreateBucketIfNotExists([]byte(name))
-
 		if err != nil {
 			return err
 		}
@@ -76,11 +84,9 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 		key, _ := cursor.Last()
 
 		var version uint64
-
 		if key != nil {
 			version = binary.BigEndian.Uint64(key)
 		}
-
 		version++
 
 		newKey := make([]byte, 8)
@@ -90,7 +96,7 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	})
 
 	if err != nil {
-		http.Error(w, "Error updating database", http.StatusInternalServerError)
+		http.Error(w, "Failed to store secret", http.StatusInternalServerError)
 		return
 	}
 
@@ -113,7 +119,6 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 			http.Error(w, "Invalid version parameter", http.StatusBadRequest)
 			return
 		}
-
 		key = make([]byte, 8)
 		binary.BigEndian.PutUint64(key, version)
 	}
@@ -123,43 +128,59 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	err := database.DB.View(func(tx *bolt.Tx) error {
 		secrets := tx.Bucket([]byte("Secrets"))
-
 		if secrets == nil {
-			return fmt.Errorf("secret not found")
+			return errNotFound
 		}
 
 		target := secrets.Bucket([]byte(name))
 		if target == nil {
-			return fmt.Errorf("secret does not exist")
+			return errNotFound
 		}
 
 		if versionStr == "" {
 			cursor := target.Cursor()
 			key, _ = cursor.Last()
-
 			if key == nil {
-				return fmt.Errorf("no versions found")
+				return errNoVersions
+			}
+
+			data := target.Get(key)
+			if data == nil {
+				return errNoVersions
+			}
+			var s Secret
+			if err := json.Unmarshal(data, &s); err != nil {
+				return fmt.Errorf("failed to parse secret: %w", err)
+			}
+			if s.Tombstone {
+				return errTombstoned
 			}
 		}
 
 		data := target.Get(key)
 		if data == nil {
-			return fmt.Errorf("version does not exist")
+			return errVersionNotFound
 		}
 
 		var secret Secret
 		if err := json.Unmarshal(data, &secret); err != nil {
-			return err
+			return fmt.Errorf("failed to parse secret: %w", err)
 		}
 
 		encryptedDEK = secret.EncryptedDEK
 		encryptedData = secret.EncryptedSecret
-
 		return nil
 	})
 
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		switch err {
+		case errNotFound, errNoVersions, errVersionNotFound:
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case errTombstoned:
+			http.Error(w, err.Error(), http.StatusGone)
+		default:
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -180,14 +201,12 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-
 	if name == "" {
 		http.Error(w, "Missing secret name", http.StatusBadRequest)
 		return
 	}
 
 	versionStr := r.URL.Query().Get("version")
-
 	var version uint64
 
 	if versionStr != "" {
@@ -202,26 +221,23 @@ func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 	err := database.DB.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("Secrets"))
 		if b == nil {
-			return errors.New("secrets bucket not found")
+			return errNotFound
 		}
 
 		target := b.Bucket([]byte(name))
 		if target == nil {
-			return errors.New("secret not found")
+			return errNotFound
 		}
 
 		if versionStr == "" {
 			cursor := target.Cursor()
 			key, _ := cursor.Last()
-
 			if key == nil {
-				return errors.New("no versions available")
+				return errNoVersions
 			}
-
 			if len(key) != 8 {
-				return errors.New("invalid version key")
+				return errBadVersionKey
 			}
-
 			version = binary.BigEndian.Uint64(key)
 		}
 
@@ -229,19 +245,18 @@ func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 		binary.BigEndian.PutUint64(key, version)
 
 		if target.Get(key) == nil {
-			return errors.New("version not found")
+			return errVersionNotFound
 		}
 
 		return target.Delete(key)
 	})
 
 	if err != nil {
-		switch err.Error() {
-		case "secrets bucket not found",
-			"secret not found",
-			"no versions available",
-			"version not found":
+		switch err {
+		case errNotFound, errNoVersions, errVersionNotFound:
 			http.Error(w, err.Error(), http.StatusNotFound)
+		case errBadVersionKey:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 		default:
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 		}
@@ -251,54 +266,59 @@ func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func DeleteHandler(w http.ResponseWriter, r *http.Request) { // when no version has been specified
+func DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-
 	if name == "" {
 		http.Error(w, "Missing secret name", http.StatusBadRequest)
 		return
 	}
 
-	secret := Secret{
-		EncryptedDEK:    nil,
-		EncryptedSecret: nil,
-		createdAt:       time.Now(),
-		Tombstone:       true,
+	tombstone := Secret{
+		Tombstone: true,
+		CreatedAt: time.Now(),
 	}
 
-	data, err := json.Marshal(secret)
-
+	data, err := json.Marshal(tombstone)
 	if err != nil {
+		http.Error(w, "Failed to serialize tombstone", http.StatusInternalServerError)
 		return
 	}
 
 	err = database.DB.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("Secrets"))
-
 		if b == nil {
-			return fmt.Errorf("Bucket not found")
+			return errNotFound
 		}
 
 		target := b.Bucket([]byte(name))
-
 		if target == nil {
-			return fmt.Errorf("record does not exist")
+			return errNotFound
 		}
 
 		cursor := target.Cursor()
 		key, _ := cursor.Last()
 
 		var version uint64
-
 		if key != nil {
 			version = binary.BigEndian.Uint64(key)
 		}
-
 		version++
 
-		var key_ []byte
-		binary.BigEndian.PutUint64(key_, version)
+		newKey := make([]byte, 8)
+		binary.BigEndian.PutUint64(newKey, version)
 
-		return target.Put(key_, data)
+		return target.Put(newKey, data)
 	})
+
+	if err != nil {
+		switch err {
+		case errNotFound:
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }

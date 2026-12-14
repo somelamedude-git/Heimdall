@@ -463,7 +463,7 @@ func destroy(t *testing.T, mux *http.ServeMux, name string, version int) (int, s
 	return w.Code, string(body)
 }
 
-// makeFullRouter adds the DESTROY route alongside PUT and GET.
+// makeFullRouter adds DESTROY and DELETE routes alongside PUT and GET.
 func makeFullRouter(k []byte) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /put/{name}", func(w http.ResponseWriter, r *http.Request) {
@@ -473,7 +473,19 @@ func makeFullRouter(k []byte) *http.ServeMux {
 		handlers.GetHandler(w, r, k)
 	})
 	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
+	mux.HandleFunc("DELETE /delete/{name}", handlers.DeleteHandler)
 	return mux
+}
+
+// softDelete sends DELETE /delete/{name} (tombstone) and asserts 204.
+func softDelete(t *testing.T, mux *http.ServeMux, name string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodDelete, "/delete/"+name, nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("soft DELETE %q: expected 204, got %d — %s", name, w.Code, w.Body.String())
+	}
 }
 
 func TestDestroyHandler_DeletesLatestVersion(t *testing.T) {
@@ -630,5 +642,128 @@ func TestDestroyHandler_ZeroVersionParam_Returns400(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for version=0, got %d", w.Code)
+	}
+}
+
+// --- DeleteHandler (soft delete / tombstone) ---
+
+func TestDeleteHandler_SoftDeleteReturns204(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "value")
+	softDelete(t, mux, "mykey")
+}
+
+func TestDeleteHandler_GetAfterSoftDelete_Returns410(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "value")
+	softDelete(t, mux, "mykey")
+
+	// No version param — cursor.Last() lands on the tombstone → 410 Gone.
+	code, body := get(t, mux, "mykey", 0)
+	if code != http.StatusGone {
+		t.Fatalf("expected 410 after soft delete, got %d — %s", code, body)
+	}
+}
+
+func TestDeleteHandler_GetSpecificVersionAfterSoftDelete_StillReturnsData(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")  // version 1
+	softDelete(t, mux, "mykey") // version 2 is tombstone
+
+	// Explicitly requesting version 1 must still return the data.
+	code, body := get(t, mux, "mykey", 1)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 for explicit version 1, got %d — %s", code, body)
+	}
+	if body != "v1" {
+		t.Fatalf("expected %q, got %q", "v1", body)
+	}
+}
+
+func TestDeleteHandler_PutAfterSoftDelete_ResurrectsSecret(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "original")
+	softDelete(t, mux, "mykey")
+
+	// A new PUT after a soft delete creates a new live version.
+	put(t, mux, "mykey", "resurrected")
+
+	// Latest GET must return the new value, not 410.
+	code, body := get(t, mux, "mykey", 0)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 after resurrection, got %d — %s", code, body)
+	}
+	if body != "resurrected" {
+		t.Fatalf("expected %q, got %q", "resurrected", body)
+	}
+}
+
+func TestDeleteHandler_NonExistentSecret_Returns404(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	req := httptest.NewRequest(http.MethodDelete, "/delete/nonexistent", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing secret, got %d", w.Code)
+	}
+}
+
+func TestDeleteHandler_MissingName_Returns400(t *testing.T) {
+	defer setupDB(t)()
+
+	req := httptest.NewRequest(http.MethodDelete, "/delete/", nil)
+	w := httptest.NewRecorder()
+	handlers.DeleteHandler(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing name, got %d", w.Code)
+	}
+}
+
+func TestDeleteHandler_MultipleSoftDeletes_EachAddsVersion(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "mykey", "v1")  // version 1
+	softDelete(t, mux, "mykey") // version 2 tombstone
+	softDelete(t, mux, "mykey") // version 3 tombstone
+
+	// Latest must still be 410.
+	code, _ := get(t, mux, "mykey", 0)
+	if code != http.StatusGone {
+		t.Fatalf("expected 410 after multiple soft deletes, got %d", code)
+	}
+
+	// Version 1 is still accessible.
+	code, body := get(t, mux, "mykey", 1)
+	if code != http.StatusOK || body != "v1" {
+		t.Fatalf("expected v1 at version 1, got code %d body %q", code, body)
+	}
+}
+
+func TestDeleteHandler_DoesNotAffectOtherSecrets(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeFullRouter(kek)
+
+	put(t, mux, "alpha", "alpha-value")
+	put(t, mux, "beta", "beta-value")
+
+	softDelete(t, mux, "alpha")
+
+	// beta must be completely unaffected.
+	code, body := get(t, mux, "beta", 0)
+	if code != http.StatusOK || body != "beta-value" {
+		t.Fatalf("expected beta-value, got code %d body %q", code, body)
 	}
 }
