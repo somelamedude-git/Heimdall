@@ -5,6 +5,7 @@ import (
 	"Heimdall/utils"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -175,4 +176,77 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	}
 
 	w.Write(plainData)
+}
+
+func DestroyHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	if name == "" {
+		http.Error(w, "Missing secret name", http.StatusBadRequest)
+		return
+	}
+
+	versionStr := r.URL.Query().Get("version")
+
+	var version uint64
+
+	if versionStr != "" {
+		parsed, err := strconv.ParseUint(versionStr, 10, 64)
+		if err != nil || parsed == 0 {
+			http.Error(w, "Invalid version number", http.StatusBadRequest)
+			return
+		}
+		version = parsed
+	}
+
+	err := database.DB.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("Secrets"))
+		if b == nil {
+			return errors.New("secrets bucket not found")
+		}
+
+		target := b.Bucket([]byte(name))
+		if target == nil {
+			return errors.New("secret not found")
+		}
+
+		if versionStr == "" {
+			cursor := target.Cursor()
+			key, _ := cursor.Last()
+
+			if key == nil {
+				return errors.New("no versions available")
+			}
+
+			if len(key) != 8 {
+				return errors.New("invalid version key")
+			}
+
+			version = binary.BigEndian.Uint64(key)
+		}
+
+		key := make([]byte, 8)
+		binary.BigEndian.PutUint64(key, version)
+
+		if target.Get(key) == nil {
+			return errors.New("version not found")
+		}
+
+		return target.Delete(key)
+	})
+
+	if err != nil {
+		switch err.Error() {
+		case "secrets bucket not found",
+			"secret not found",
+			"no versions available",
+			"version not found":
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
