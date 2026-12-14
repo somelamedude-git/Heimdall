@@ -250,3 +250,55 @@ func DestroyHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func DeleteHandler(w http.ResponseWriter, r *http.Request) { // when no version has been specified
+	name := r.PathValue("name")
+
+	if name == "" {
+		http.Error(w, "Missing secret name", http.StatusBadRequest)
+		return
+	}
+
+	secret := Secret{
+		EncryptedDEK:    nil,
+		EncryptedSecret: nil,
+		createdAt:       time.Now(),
+		Tombstone:       true,
+	}
+
+	data, err := json.Marshal(secret)
+
+	if err != nil {
+		return
+	}
+
+	err = database.DB.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("Secrets"))
+
+		if b == nil {
+			return fmt.Errorf("Bucket not found")
+		}
+
+		target := b.Bucket([]byte(name))
+
+		if target == nil {
+			return fmt.Errorf("record does not exist")
+		}
+
+		cursor := target.Cursor()
+		key, _ := cursor.Last()
+
+		var version uint64
+
+		if key != nil {
+			version = binary.BigEndian.Uint64(key)
+		}
+
+		version++
+
+		var key_ []byte
+		binary.BigEndian.PutUint64(key_, version)
+
+		return target.Put(key_, data)
+	})
+}

@@ -32,6 +32,7 @@ func main() {
 	})
 
 	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
+	mux.HandleFunc("DELETE /delete/{name}", handlers.DeleteHandler)
 
 	s := &http.Server{
 		Addr:           ":8080",
