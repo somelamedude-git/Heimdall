@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -16,6 +17,8 @@ import (
 type Secret struct {
 	EncryptedDEK    []byte
 	EncryptedSecret []byte
+	Tombstone       bool
+	createdAt       time.Time
 }
 
 func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
@@ -49,6 +52,8 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	secret := Secret{
 		EncryptedDEK:    DEK,
 		EncryptedSecret: encrypted,
+		Tombstone:       false,
+		createdAt:       time.Now(),
 	}
 
 	data, err := json.Marshal(secret)
