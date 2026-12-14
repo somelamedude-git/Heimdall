@@ -91,7 +91,7 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
+func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	name := r.PathValue("name")
 	if name == "" {
 		http.Error(w, "Missing name parameter", http.StatusBadRequest)
@@ -99,19 +99,23 @@ func GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	}
 
 	versionStr := r.URL.Query().Get("version")
-	version, err := strconv.ParseUint(versionStr, 10, 64)
+	var key []byte
 
-	if err != nil {
-		return
+	if versionStr != "" {
+		version, err := strconv.ParseUint(versionStr, 10, 64)
+		if err != nil {
+			http.Error(w, "Invalid version parameter", http.StatusBadRequest)
+			return
+		}
+
+		key = make([]byte, 8)
+		binary.BigEndian.PutUint64(key, version)
 	}
-
-	key := make([]byte, 8)
-	binary.BigEndian.PutUint64(key, version)
 
 	var encryptedData []byte
 	var encryptedDEK []byte
 
-	err = database.DB.View(func(tx *bolt.Tx) error {
+	err := database.DB.View(func(tx *bolt.Tx) error {
 		secrets := tx.Bucket([]byte("secrets"))
 
 		if secrets == nil {
@@ -119,19 +123,25 @@ func GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
 		}
 
 		target := secrets.Bucket([]byte(name))
-
 		if target == nil {
 			return fmt.Errorf("secret does not exist")
 		}
 
-		data := target.Get(key)
+		if versionStr == "" {
+			cursor := target.Cursor()
+			key, _ = cursor.Last()
 
+			if key == nil {
+				return fmt.Errorf("no versions found")
+			}
+		}
+
+		data := target.Get(key)
 		if data == nil {
 			return fmt.Errorf("version does not exist")
 		}
 
 		var secret Secret
-
 		if err := json.Unmarshal(data, &secret); err != nil {
 			return err
 		}
@@ -143,18 +153,19 @@ func GetHandler2(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	})
 
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 
 	DDEK, err := utils.DecryptGCM(encryptedDEK, KEK)
-
 	if err != nil {
+		http.Error(w, "Decryption failed", http.StatusInternalServerError)
 		return
 	}
 
 	plainData, err := utils.DecryptGCM(encryptedData, DDEK)
-
 	if err != nil {
+		http.Error(w, "Decryption failed", http.StatusInternalServerError)
 		return
 	}
 
