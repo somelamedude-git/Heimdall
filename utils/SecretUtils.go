@@ -48,12 +48,13 @@ func DecryptGCM(ciphertext []byte, key []byte, AAD []byte) ([]byte, error) {
 	return gcm.Open(nil, nonce, ciphertext, AAD)
 }
 
-func BuildAAD(name string, creationDate time.Time, version uint64) []byte {
+func BuildAAD(name string, creationDate time.Time, version uint64, label string) []byte {
 	return []byte(fmt.Appendf(
 		nil,
-		"heimdall|%s|%d|%d",
+		"heimdall|%s|%d|%d|%s",
 		name,
 		creationDate.Unix(),
 		version,
+		label,
 	))
 }

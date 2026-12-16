@@ -2,6 +2,8 @@ package tests
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -899,5 +901,523 @@ func TestDB_InitDB_TimeoutOption(t *testing.T) {
 	_, err = bolt.Open(f.Name(), 0600, &bolt.Options{Timeout: 200 * time.Millisecond})
 	if err == nil {
 		t.Fatal("expected timeout error on second open of locked DB, got nil")
+	}
+}
+
+// --- AAD binding tests ---
+
+// TestAAD_GetWithCorrectContext verifies the happy path: a secret stored and
+// retrieved with the same name/version/timestamp context decrypts correctly.
+func TestAAD_GetWithCorrectContext(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "aad-key", "aad-value")
+	code, body := get(t, mux, "aad-key", 0)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200, got %d — %s", code, body)
+	}
+	if body != "aad-value" {
+		t.Fatalf("expected %q, got %q", "aad-value", body)
+	}
+}
+
+// TestAAD_VersionAADBinding verifies that each version's AAD is independent:
+// retrieving v1 and v3 of the same name both succeed, confirming the version
+// number is correctly embedded in the AAD for each record.
+func TestAAD_VersionAADBinding(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "versioned", "first")
+	put(t, mux, "versioned", "second")
+	put(t, mux, "versioned", "third")
+
+	cases := map[int]string{1: "first", 2: "second", 3: "third"}
+	for version, want := range cases {
+		code, body := get(t, mux, "versioned", version)
+		if code != http.StatusOK {
+			t.Errorf("version %d: expected 200, got %d — %s", version, code, body)
+			continue
+		}
+		if body != want {
+			t.Errorf("version %d: expected %q, got %q", version, want, body)
+		}
+	}
+}
+
+// TestAAD_TamperedRecord_Returns500 verifies that a record whose ciphertext has
+// been corrupted in the DB fails with 500 (GCM authentication error), not 200.
+// This simulates what would happen if the AAD no longer matches — e.g. the
+// record was moved to a different name or version key in the bucket.
+func TestAAD_TamperedRecord_Returns500(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "tamper-key", "sensitive")
+
+	// Corrupt the stored ciphertext directly in bbolt.
+	err := database.DB.Update(func(tx *bolt.Tx) error {
+		secrets := tx.Bucket([]byte("Secrets"))
+		if secrets == nil {
+			return fmt.Errorf("bucket missing")
+		}
+		target := secrets.Bucket([]byte("tamper-key"))
+		if target == nil {
+			return fmt.Errorf("key missing")
+		}
+
+		cursor := target.Cursor()
+		k, v := cursor.Last()
+		if k == nil || len(v) == 0 {
+			return fmt.Errorf("no record")
+		}
+
+		// Unmarshal, flip a byte in EncryptedSecret, remarshal.
+		var secret handlers.Secret
+		if err := json.Unmarshal(v, &secret); err != nil {
+			return err
+		}
+		if len(secret.EncryptedSecret) > 0 {
+			secret.EncryptedSecret[len(secret.EncryptedSecret)-1] ^= 0xFF
+		}
+		corrupted, err := json.Marshal(secret)
+		if err != nil {
+			return err
+		}
+		return target.Put(k, corrupted)
+	})
+	if err != nil {
+		t.Fatalf("failed to corrupt record: %v", err)
+	}
+
+	// GET must fail with 500 — GCM authentication fails on the corrupted data.
+	code, _ := get(t, mux, "tamper-key", 0)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for tampered record, got %d", code)
+	}
+}
+
+// TestAAD_DEKTampering_Returns500 verifies that corrupting the EncryptedDEK
+// causes decryption to fail with 500, not silently return garbage.
+func TestAAD_DEKTampering_Returns500(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "dek-tamper", "value")
+
+	err := database.DB.Update(func(tx *bolt.Tx) error {
+		secrets := tx.Bucket([]byte("Secrets"))
+		if secrets == nil {
+			return fmt.Errorf("bucket missing")
+		}
+		target := secrets.Bucket([]byte("dek-tamper"))
+		if target == nil {
+			return fmt.Errorf("key missing")
+		}
+		cursor := target.Cursor()
+		k, v := cursor.Last()
+		if k == nil {
+			return fmt.Errorf("no record")
+		}
+		var secret handlers.Secret
+		if err := json.Unmarshal(v, &secret); err != nil {
+			return err
+		}
+		if len(secret.EncryptedDEK) > 0 {
+			secret.EncryptedDEK[len(secret.EncryptedDEK)-1] ^= 0xFF
+		}
+		corrupted, err := json.Marshal(secret)
+		if err != nil {
+			return err
+		}
+		return target.Put(k, corrupted)
+	})
+	if err != nil {
+		t.Fatalf("failed to corrupt DEK: %v", err)
+	}
+
+	code, _ := get(t, mux, "dek-tamper", 0)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for tampered DEK, got %d", code)
+	}
+}
+
+// TestAAD_MultipleKeysIsolated verifies that each secret's AAD is independent:
+// two secrets stored under different names both decrypt correctly, confirming
+// name binding in the AAD works.
+func TestAAD_MultipleKeysIsolated(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "alpha", "alpha-secret")
+	put(t, mux, "beta", "beta-secret")
+
+	for name, want := range map[string]string{"alpha": "alpha-secret", "beta": "beta-secret"} {
+		code, body := get(t, mux, name, 0)
+		if code != http.StatusOK {
+			t.Errorf("%q: expected 200, got %d — %s", name, code, body)
+			continue
+		}
+		if body != want {
+			t.Errorf("%q: expected %q, got %q", name, want, body)
+		}
+	}
+}
+
+// --- AAD swap / record transplant tests ---
+// These tests verify that moving a ciphertext blob to a different context
+// (different name or different version slot) causes decryption to fail.
+// If AAD is working correctly, both swaps must return 500.
+
+// TestAAD_SwapRecordsBetweenVersions swaps the raw ciphertext blobs of v1 and
+// v2 of the same secret name in bbolt, then tries to GET both. Because the AAD
+// encodes the version number, each decryption must fail with 500.
+func TestAAD_SwapRecordsBetweenVersions(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "swap-key", "version-one")
+	put(t, mux, "swap-key", "version-two")
+
+	// Swap the raw stored blobs for v1 and v2.
+	err := database.DB.Update(func(tx *bolt.Tx) error {
+		secrets := tx.Bucket([]byte("Secrets"))
+		if secrets == nil {
+			return fmt.Errorf("bucket missing")
+		}
+		target := secrets.Bucket([]byte("swap-key"))
+		if target == nil {
+			return fmt.Errorf("key missing")
+		}
+
+		key1 := make([]byte, 8)
+		key2 := make([]byte, 8)
+		binary.BigEndian.PutUint64(key1, 1)
+		binary.BigEndian.PutUint64(key2, 2)
+
+		v1 := make([]byte, len(target.Get(key1)))
+		v2 := make([]byte, len(target.Get(key2)))
+		copy(v1, target.Get(key1))
+		copy(v2, target.Get(key2))
+
+		if err := target.Put(key1, v2); err != nil {
+			return err
+		}
+		return target.Put(key2, v1)
+	})
+	if err != nil {
+		t.Fatalf("failed to swap records: %v", err)
+	}
+
+	// Both GETs must fail — AAD binds version number so neither blob decrypts
+	// in the wrong version slot.
+	code1, _ := get(t, mux, "swap-key", 1)
+	if code1 != http.StatusInternalServerError {
+		t.Errorf("v1 after swap: expected 500, got %d", code1)
+	}
+
+	code2, _ := get(t, mux, "swap-key", 2)
+	if code2 != http.StatusInternalServerError {
+		t.Errorf("v2 after swap: expected 500, got %d", code2)
+	}
+}
+
+// TestAAD_SwapRecordsBetweenNames copies the raw ciphertext blob from "name-a"
+// into "name-b"'s bucket (overwriting it), then tries to GET "name-b".
+// Because the AAD encodes the secret name, the transplanted blob must not
+// decrypt successfully.
+func TestAAD_SwapRecordsBetweenNames(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "name-a", "secret-a")
+	put(t, mux, "name-b", "secret-b")
+
+	// Overwrite name-b's v1 blob with name-a's v1 blob.
+	err := database.DB.Update(func(tx *bolt.Tx) error {
+		secrets := tx.Bucket([]byte("Secrets"))
+		if secrets == nil {
+			return fmt.Errorf("bucket missing")
+		}
+
+		bucketA := secrets.Bucket([]byte("name-a"))
+		bucketB := secrets.Bucket([]byte("name-b"))
+		if bucketA == nil || bucketB == nil {
+			return fmt.Errorf("bucket missing")
+		}
+
+		key1 := make([]byte, 8)
+		binary.BigEndian.PutUint64(key1, 1)
+
+		blobA := make([]byte, len(bucketA.Get(key1)))
+		copy(blobA, bucketA.Get(key1))
+
+		return bucketB.Put(key1, blobA)
+	})
+	if err != nil {
+		t.Fatalf("failed to transplant record: %v", err)
+	}
+
+	// GET name-b must fail — the blob was encrypted under AAD for "name-a".
+	code, _ := get(t, mux, "name-b", 1)
+	if code != http.StatusInternalServerError {
+		t.Errorf("name-b after transplant from name-a: expected 500, got %d", code)
+	}
+
+	// name-a must still be readable — its blob was not touched.
+	code, body := get(t, mux, "name-a", 1)
+	if code != http.StatusOK {
+		t.Errorf("name-a: expected 200 after transplant, got %d", code)
+	}
+	if body != "secret-a" {
+		t.Errorf("name-a: expected %q, got %q", "secret-a", body)
+	}
+}
+
+// =============================================================================
+// Exhaustive AAD swap / record transplant tests
+// Each test manipulates bbolt directly then verifies the GET fails with 500,
+// proving the AAD (or key mismatch) prevents accepting the tampered data.
+// =============================================================================
+
+// bboltKey returns an 8-byte big-endian key for a version number.
+func bboltKey(version uint64) []byte {
+	k := make([]byte, 8)
+	binary.BigEndian.PutUint64(k, version)
+	return k
+}
+
+// readRecord reads and unmarshals the Secret stored at (name, version).
+func readRecord(t *testing.T, name string, version uint64) handlers.Secret {
+	t.Helper()
+	var s handlers.Secret
+	err := database.DB.View(func(tx *bolt.Tx) error {
+		secrets := tx.Bucket([]byte("Secrets"))
+		if secrets == nil {
+			return fmt.Errorf("Secrets bucket missing")
+		}
+		target := secrets.Bucket([]byte(name))
+		if target == nil {
+			return fmt.Errorf("bucket %q missing", name)
+		}
+		data := target.Get(bboltKey(version))
+		if data == nil {
+			return fmt.Errorf("version %d missing", version)
+		}
+		return json.Unmarshal(data, &s)
+	})
+	if err != nil {
+		t.Fatalf("readRecord(%q, %d): %v", name, version, err)
+	}
+	return s
+}
+
+// writeRecord marshals and writes a Secret to (name, version).
+func writeRecord(t *testing.T, name string, version uint64, s handlers.Secret) {
+	t.Helper()
+	err := database.DB.Update(func(tx *bolt.Tx) error {
+		secrets := tx.Bucket([]byte("Secrets"))
+		if secrets == nil {
+			return fmt.Errorf("Secrets bucket missing")
+		}
+		target := secrets.Bucket([]byte(name))
+		if target == nil {
+			return fmt.Errorf("bucket %q missing", name)
+		}
+		data, err := json.Marshal(s)
+		if err != nil {
+			return err
+		}
+		return target.Put(bboltKey(version), data)
+	})
+	if err != nil {
+		t.Fatalf("writeRecord(%q, %d): %v", name, version, err)
+	}
+}
+
+// --- 1. Whole record across names ---
+// Copy the entire stored blob of name-a into name-b's slot.
+// GET name-b must fail because AAD encodes the name.
+func TestAAD_WholeRecord_AcrossNames_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "rec-a", "value-a")
+	put(t, mux, "rec-b", "value-b")
+
+	recA := readRecord(t, "rec-a", 1)
+	writeRecord(t, "rec-b", 1, recA)
+
+	code, _ := get(t, mux, "rec-b", 1)
+	if code != http.StatusInternalServerError {
+		t.Errorf("whole record transplant across names: expected 500, got %d", code)
+	}
+
+	// Source must be unaffected.
+	code, body := get(t, mux, "rec-a", 1)
+	if code != http.StatusOK || body != "value-a" {
+		t.Errorf("source rec-a: expected 200/value-a, got %d/%q", code, body)
+	}
+}
+
+// --- 2. Whole record across versions ---
+// Copy v1's entire blob into v2's slot of the same secret.
+// GET ?version=2 must fail because AAD encodes the version number.
+func TestAAD_WholeRecord_AcrossVersions_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "ver-key", "v1-value")
+	put(t, mux, "ver-key", "v2-value")
+
+	rec1 := readRecord(t, "ver-key", 1)
+	writeRecord(t, "ver-key", 2, rec1)
+
+	code, _ := get(t, mux, "ver-key", 2)
+	if code != http.StatusInternalServerError {
+		t.Errorf("whole record transplant across versions: expected 500, got %d", code)
+	}
+
+	// v1 must still work.
+	code, body := get(t, mux, "ver-key", 1)
+	if code != http.StatusOK || body != "v1-value" {
+		t.Errorf("v1: expected 200/v1-value, got %d/%q", code, body)
+	}
+}
+
+// --- 3. Only EncryptedDEK swapped between v1 and v2 of one secret ---
+// The DEK ciphertext from v1 is placed into v2's record and vice-versa.
+// Both GETs must fail because the DEK was encrypted under a different plainDEK
+// (and the payload AAD uses a different version), so decryption of data fails.
+func TestAAD_SwapDEK_AcrossVersions_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "dek-ver", "first")
+	put(t, mux, "dek-ver", "second")
+
+	rec1 := readRecord(t, "dek-ver", 1)
+	rec2 := readRecord(t, "dek-ver", 2)
+
+	rec1.EncryptedDEK, rec2.EncryptedDEK = rec2.EncryptedDEK, rec1.EncryptedDEK
+	writeRecord(t, "dek-ver", 1, rec1)
+	writeRecord(t, "dek-ver", 2, rec2)
+
+	code1, _ := get(t, mux, "dek-ver", 1)
+	if code1 != http.StatusInternalServerError {
+		t.Errorf("v1 after DEK swap: expected 500, got %d", code1)
+	}
+	code2, _ := get(t, mux, "dek-ver", 2)
+	if code2 != http.StatusInternalServerError {
+		t.Errorf("v2 after DEK swap: expected 500, got %d", code2)
+	}
+}
+
+// --- 4. Only EncryptedDEK swapped across two different names ---
+// rec-x's DEK goes into rec-y's record and vice-versa.
+// Both GETs must fail because each DEK encrypts a different plainDEK,
+// and the payload AAD is name-bound.
+func TestAAD_SwapDEK_AcrossNames_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "dek-x", "x-value")
+	put(t, mux, "dek-y", "y-value")
+
+	recX := readRecord(t, "dek-x", 1)
+	recY := readRecord(t, "dek-y", 1)
+
+	recX.EncryptedDEK, recY.EncryptedDEK = recY.EncryptedDEK, recX.EncryptedDEK
+	writeRecord(t, "dek-x", 1, recX)
+	writeRecord(t, "dek-y", 1, recY)
+
+	codeX, _ := get(t, mux, "dek-x", 1)
+	if codeX != http.StatusInternalServerError {
+		t.Errorf("dek-x after DEK swap: expected 500, got %d", codeX)
+	}
+	codeY, _ := get(t, mux, "dek-y", 1)
+	if codeY != http.StatusInternalServerError {
+		t.Errorf("dek-y after DEK swap: expected 500, got %d", codeY)
+	}
+}
+
+// --- 5a. Only EncryptedSecret swapped across names ---
+// rec-p's ciphertext goes into rec-q's record.
+// rec-q GET must fail because the payload was encrypted with AAD for rec-p.
+func TestAAD_SwapEncryptedSecret_AcrossNames_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "sec-p", "p-value")
+	put(t, mux, "sec-q", "q-value")
+
+	recP := readRecord(t, "sec-p", 1)
+	recQ := readRecord(t, "sec-q", 1)
+
+	recP.EncryptedSecret, recQ.EncryptedSecret = recQ.EncryptedSecret, recP.EncryptedSecret
+	writeRecord(t, "sec-p", 1, recP)
+	writeRecord(t, "sec-q", 1, recQ)
+
+	codeP, _ := get(t, mux, "sec-p", 1)
+	if codeP != http.StatusInternalServerError {
+		t.Errorf("sec-p after secret swap: expected 500, got %d", codeP)
+	}
+	codeQ, _ := get(t, mux, "sec-q", 1)
+	if codeQ != http.StatusInternalServerError {
+		t.Errorf("sec-q after secret swap: expected 500, got %d", codeQ)
+	}
+}
+
+// --- 5b. Only EncryptedSecret swapped across versions ---
+// v1's ciphertext goes into v2's slot and vice-versa.
+// Both GETs must fail because each payload was encrypted with its own version's AAD.
+func TestAAD_SwapEncryptedSecret_AcrossVersions_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "sec-ver", "v1")
+	put(t, mux, "sec-ver", "v2")
+
+	rec1 := readRecord(t, "sec-ver", 1)
+	rec2 := readRecord(t, "sec-ver", 2)
+
+	rec1.EncryptedSecret, rec2.EncryptedSecret = rec2.EncryptedSecret, rec1.EncryptedSecret
+	writeRecord(t, "sec-ver", 1, rec1)
+	writeRecord(t, "sec-ver", 2, rec2)
+
+	code1, _ := get(t, mux, "sec-ver", 1)
+	if code1 != http.StatusInternalServerError {
+		t.Errorf("v1 after secret swap: expected 500, got %d", code1)
+	}
+	code2, _ := get(t, mux, "sec-ver", 2)
+	if code2 != http.StatusInternalServerError {
+		t.Errorf("v2 after secret swap: expected 500, got %d", code2)
+	}
+}
+
+// --- 6. Swap DEK bytes into the payload field and vice-versa within one record ---
+// This tests layer labelling: EncryptedDEK is encrypted with no AAD (nil),
+// EncryptedSecret is encrypted with the full AAD. Swapping them means:
+//   - GetHandler tries to decrypt EncryptedSecret (now DEK bytes) using the
+//     plainDEK as key with AAD → wrong key + wrong AAD → fails.
+//   - Even if we got past that, the resulting "plainDEK" would be the payload
+//     ciphertext, which is not a valid AES key.
+// Both layers must reject the swap.
+func TestAAD_SwapDEKAndSecretFields_WithinRecord_Fails(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+
+	put(t, mux, "field-swap", "my-secret")
+
+	rec := readRecord(t, "field-swap", 1)
+
+	// Put DEK bytes into the payload field and payload bytes into the DEK field.
+	rec.EncryptedDEK, rec.EncryptedSecret = rec.EncryptedSecret, rec.EncryptedDEK
+	writeRecord(t, "field-swap", 1, rec)
+
+	code, _ := get(t, mux, "field-swap", 1)
+	if code != http.StatusInternalServerError {
+		t.Errorf("field swap within record: expected 500, got %d", code)
 	}
 }

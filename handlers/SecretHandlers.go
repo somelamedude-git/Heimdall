@@ -68,12 +68,6 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	plainDEK := utils.GenerateRandom(32)
 
-	DEK, err := utils.EncryptGCM(plainDEK, KEK, nil)
-	if err != nil {
-		http.Error(w, "Failed to encrypt DEK", http.StatusInternalServerError)
-		return
-	}
-
 	err = database.DB.Update(func(tx *bolt.Tx) error {
 		secrets, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
 		if err != nil {
@@ -96,7 +90,14 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 		currTime := time.Now()
 
-		AAD := utils.BuildAAD(name, currTime, version)
+		DEKAAD := utils.BuildAAD(name, currTime, version, "DEK")
+		DEK, err := utils.EncryptGCM(plainDEK, KEK, DEKAAD)
+
+		if err != nil {
+			return err
+		}
+
+		AAD := utils.BuildAAD(name, currTime, version, "data")
 		encrypted, err := utils.EncryptGCM(body, plainDEK, AAD)
 
 		if err != nil {
@@ -219,9 +220,10 @@ func GetHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 		return
 	}
 
-	AAD := utils.BuildAAD(name, createdAt, v)
+	AAD := utils.BuildAAD(name, createdAt, v, "data")
+	DDEKAAD := utils.BuildAAD(name, createdAt, v, "DEK")
 
-	DDEK, err := utils.DecryptGCM(encryptedDEK, KEK, nil)
+	DDEK, err := utils.DecryptGCM(encryptedDEK, KEK, DDEKAAD)
 	if err != nil {
 		http.Error(w, "Decryption failed", http.StatusInternalServerError)
 		return
