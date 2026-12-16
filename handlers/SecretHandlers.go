@@ -67,28 +67,10 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 	}
 
 	plainDEK := utils.GenerateRandom(32)
-	encrypted, err := utils.EncryptGCM(body, plainDEK)
-	if err != nil {
-		http.Error(w, "Failed to encrypt data", http.StatusInternalServerError)
-		return
-	}
 
-	DEK, err := utils.EncryptGCM(plainDEK, KEK)
+	DEK, err := utils.EncryptGCM(plainDEK, KEK, nil)
 	if err != nil {
 		http.Error(w, "Failed to encrypt DEK", http.StatusInternalServerError)
-		return
-	}
-
-	secret := Secret{
-		EncryptedDEK:    DEK,
-		EncryptedSecret: encrypted,
-		Tombstone:       false,
-		CreatedAt:       time.Now(),
-	}
-
-	data, err := json.Marshal(secret)
-	if err != nil {
-		http.Error(w, "Failed to serialize secret", http.StatusInternalServerError)
 		return
 	}
 
@@ -111,6 +93,29 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 			version = binary.BigEndian.Uint64(key)
 		}
 		version++
+
+		currTime := time.Now()
+
+		AAD := utils.BuildAAD(name, currTime, version)
+		encrypted, err := utils.EncryptGCM(body, plainDEK, AAD)
+
+		if err != nil{
+			return err
+		}
+
+		secret := Secret{
+			EncryptedDEK: DEK,
+			EncryptedSecret: encrypted,
+			Tombstone : false,
+			CreatedAt: currTime,
+		}
+
+		data, err := json.Marshal(secret)
+
+		if err != nil{
+			return err
+		}
+
 
 		newKey := make([]byte, 8)
 		binary.BigEndian.PutUint64(newKey, version)

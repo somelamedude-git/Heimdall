@@ -6,9 +6,10 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"time"
 )
 
-func EncryptGCM(data []byte, key []byte) ([]byte, error) {
+func EncryptGCM(data []byte, key []byte, AAD []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -24,10 +25,10 @@ func EncryptGCM(data []byte, key []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	return gcm.Seal(nonce, nonce, data, nil), nil
+	return gcm.Seal(nonce, nonce, data, AAD), nil
 }
 
-func DecryptGCM(ciphertext []byte, key []byte) ([]byte, error) {
+func DecryptGCM(ciphertext []byte, key []byte, AAD []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -44,5 +45,15 @@ func DecryptGCM(ciphertext []byte, key []byte) ([]byte, error) {
 	}
 
 	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	return gcm.Open(nil, nonce, ciphertext, nil)
+	return gcm.Open(nil, nonce, ciphertext, AAD)
+}
+
+func BuildAAD(name string, creationDate time.Time, version uint64) []byte {
+	return []byte(fmt.Appendf(
+		nil,
+		"heimdall|%s|%d|%d",
+		name,
+		creationDate.Unix(),
+		version,
+	))
 }
