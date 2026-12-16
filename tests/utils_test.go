@@ -55,7 +55,7 @@ func TestEncryptGCM_EmptyPlaintext(t *testing.T) {
 }
 
 func TestEncryptGCM_WithAAD_ProducesOutput(t *testing.T) {
-	aad := []byte("heimdall|mykey|1700000000|1")
+	aad := utils.BuildAAD("mykey", time.Unix(1700000000, 0), 1, "data")
 	ct, err := utils.EncryptGCM([]byte("secret"), validKey, aad)
 	if err != nil {
 		t.Fatalf("unexpected error with AAD: %v", err)
@@ -66,11 +66,9 @@ func TestEncryptGCM_WithAAD_ProducesOutput(t *testing.T) {
 }
 
 func TestEncryptGCM_SameDataDifferentAAD_ProducesDifferentTags(t *testing.T) {
-	// Same plaintext and key but different AAD must produce ciphertexts whose
-	// authentication tags differ (the nonce prefix may happen to match, but the
-	// tag bytes appended after the ciphertext will not).
-	aad1 := []byte("heimdall|key|1700000000|1")
-	aad2 := []byte("heimdall|key|1700000000|2")
+	ts := time.Unix(1700000000, 0)
+	aad1 := utils.BuildAAD("key", ts, 1, "data")
+	aad2 := utils.BuildAAD("key", ts, 2, "data")
 	ct1, err := utils.EncryptGCM([]byte("data"), validKey, aad1)
 	if err != nil {
 		t.Fatalf("encrypt aad1: %v", err)
@@ -103,7 +101,7 @@ func TestDecryptGCM_RoundTrip(t *testing.T) {
 
 func TestDecryptGCM_RoundTrip_WithAAD(t *testing.T) {
 	plaintext := []byte("my secret value")
-	aad := []byte("heimdall|mykey|1700000000|1")
+	aad := utils.BuildAAD("mykey", time.Unix(1700000000, 0), 1, "data")
 	ct, err := utils.EncryptGCM(plaintext, validKey, aad)
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
@@ -118,9 +116,9 @@ func TestDecryptGCM_RoundTrip_WithAAD(t *testing.T) {
 }
 
 func TestDecryptGCM_WrongAAD_Fails(t *testing.T) {
-	// Encrypted with one AAD, decrypted with a different AAD — must fail.
-	aad := []byte("heimdall|key|1700000000|1")
-	wrongAAD := []byte("heimdall|key|1700000000|2")
+	ts := time.Unix(1700000000, 0)
+	aad := utils.BuildAAD("key", ts, 1, "data")
+	wrongAAD := utils.BuildAAD("key", ts, 2, "data")
 	ct, err := utils.EncryptGCM([]byte("secret"), validKey, aad)
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
@@ -132,7 +130,7 @@ func TestDecryptGCM_WrongAAD_Fails(t *testing.T) {
 }
 
 func TestDecryptGCM_AADPresentOnEncrypt_NilOnDecrypt_Fails(t *testing.T) {
-	aad := []byte("heimdall|key|1700000000|1")
+	aad := utils.BuildAAD("key", time.Unix(1700000000, 0), 1, "data")
 	ct, err := utils.EncryptGCM([]byte("secret"), validKey, aad)
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
@@ -148,7 +146,8 @@ func TestDecryptGCM_NilAADOnEncrypt_AADOnDecrypt_Fails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
-	_, err = utils.DecryptGCM(ct, validKey, []byte("some-aad"))
+	aad := utils.BuildAAD("key", time.Unix(1700000000, 0), 1, "data")
+	_, err = utils.DecryptGCM(ct, validKey, aad)
 	if err == nil {
 		t.Fatal("expected failure when decrypting with AAD that was absent during encryption")
 	}
@@ -219,20 +218,37 @@ func TestDecryptGCM_EmptyPlaintextRoundTrip(t *testing.T) {
 
 // --- BuildAAD ---
 
-func TestBuildAAD_ContainsNameVersionAndTimestamp(t *testing.T) {
+func TestBuildAAD_ContainsAllFields(t *testing.T) {
 	ts := time.Unix(1700000000, 0)
-	aad := utils.BuildAAD("mykey", ts, 3)
-	got := string(aad)
-	expected := "heimdall|mykey|1700000000|3"
+	got := string(utils.BuildAAD("mykey", ts, 3, "data"))
+	expected := "heimdall|mykey|1700000000|3|data"
 	if got != expected {
 		t.Fatalf("expected %q, got %q", expected, got)
 	}
 }
 
+func TestBuildAAD_DEKLabel(t *testing.T) {
+	ts := time.Unix(1700000000, 0)
+	got := string(utils.BuildAAD("mykey", ts, 1, "DEK"))
+	expected := "heimdall|mykey|1700000000|1|DEK"
+	if got != expected {
+		t.Fatalf("expected %q, got %q", expected, got)
+	}
+}
+
+func TestBuildAAD_DifferentLabels_ProduceDifferentAAD(t *testing.T) {
+	ts := time.Unix(1700000000, 0)
+	a := utils.BuildAAD("key", ts, 1, "DEK")
+	b := utils.BuildAAD("key", ts, 1, "data")
+	if bytes.Equal(a, b) {
+		t.Fatal("different labels produced identical AAD")
+	}
+}
+
 func TestBuildAAD_DifferentNames_ProduceDifferentAAD(t *testing.T) {
 	ts := time.Unix(1700000000, 0)
-	a := utils.BuildAAD("keyA", ts, 1)
-	b := utils.BuildAAD("keyB", ts, 1)
+	a := utils.BuildAAD("keyA", ts, 1, "data")
+	b := utils.BuildAAD("keyB", ts, 1, "data")
 	if bytes.Equal(a, b) {
 		t.Fatal("different names produced identical AAD")
 	}
@@ -240,40 +256,52 @@ func TestBuildAAD_DifferentNames_ProduceDifferentAAD(t *testing.T) {
 
 func TestBuildAAD_DifferentVersions_ProduceDifferentAAD(t *testing.T) {
 	ts := time.Unix(1700000000, 0)
-	a := utils.BuildAAD("key", ts, 1)
-	b := utils.BuildAAD("key", ts, 2)
+	a := utils.BuildAAD("key", ts, 1, "data")
+	b := utils.BuildAAD("key", ts, 2, "data")
 	if bytes.Equal(a, b) {
 		t.Fatal("different versions produced identical AAD")
 	}
 }
 
 func TestBuildAAD_DifferentTimestamps_ProduceDifferentAAD(t *testing.T) {
-	a := utils.BuildAAD("key", time.Unix(1700000000, 0), 1)
-	b := utils.BuildAAD("key", time.Unix(1700000001, 0), 1)
+	a := utils.BuildAAD("key", time.Unix(1700000000, 0), 1, "data")
+	b := utils.BuildAAD("key", time.Unix(1700000001, 0), 1, "data")
 	if bytes.Equal(a, b) {
 		t.Fatal("different timestamps produced identical AAD")
 	}
 }
 
 func TestBuildAAD_RoundTrip_DecryptionSucceeds(t *testing.T) {
-	// Confirm that BuildAAD produces consistent output: same inputs always
-	// give the same AAD, so encrypt and decrypt agree.
 	ts := time.Unix(1700000000, 0)
-	aad := utils.BuildAAD("mykey", ts, 1)
-
+	aad := utils.BuildAAD("mykey", ts, 1, "data")
 	ct, err := utils.EncryptGCM([]byte("payload"), validKey, aad)
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
-
-	// Rebuild AAD from same inputs — must match.
-	aad2 := utils.BuildAAD("mykey", ts, 1)
+	aad2 := utils.BuildAAD("mykey", ts, 1, "data")
 	got, err := utils.DecryptGCM(ct, validKey, aad2)
 	if err != nil {
 		t.Fatalf("decrypt with rebuilt AAD: %v", err)
 	}
 	if string(got) != "payload" {
 		t.Fatalf("expected %q, got %q", "payload", got)
+	}
+}
+
+func TestBuildAAD_DEKAndDataLabels_NonInterchangeable(t *testing.T) {
+	// A ciphertext encrypted under the "DEK" label must not decrypt under the
+	// "data" label and vice-versa.
+	ts := time.Unix(1700000000, 0)
+	dekAAD := utils.BuildAAD("key", ts, 1, "DEK")
+	dataAAD := utils.BuildAAD("key", ts, 1, "data")
+
+	ct, err := utils.EncryptGCM([]byte("secret"), validKey, dekAAD)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	_, err = utils.DecryptGCM(ct, validKey, dataAAD)
+	if err == nil {
+		t.Fatal("expected failure decrypting DEK-label ciphertext with data-label AAD")
 	}
 }
 

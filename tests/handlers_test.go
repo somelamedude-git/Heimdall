@@ -1421,3 +1421,239 @@ func TestAAD_SwapDEKAndSecretFields_WithinRecord_Fails(t *testing.T) {
 		t.Errorf("field swap within record: expected 500, got %d", code)
 	}
 }
+
+// =============================================================================
+// Bit-flip, truncation, and append mutation tests
+//
+// NOTE: There is no format-version field in the Secret struct or stored JSON,
+// so "corrupt format-version byte" and "unknown format version" tests are not
+// applicable to this codebase. All other categories are covered below.
+// =============================================================================
+
+// fieldMutator is a function that takes a copy of the original field bytes and
+// returns a mutated version.
+type fieldMutator func(original []byte) []byte
+
+// applyFieldMutation stores a secret, reads it back, applies mutatorDEK to
+// EncryptedDEK and mutatorSecret to EncryptedSecret (pass nil to leave a field
+// unchanged), writes it back, then asserts that GET returns 500.
+func applyFieldMutation(
+	t *testing.T,
+	mux *http.ServeMux,
+	name string,
+	version uint64,
+	mutatorDEK fieldMutator,
+	mutatorSecret fieldMutator,
+	label string,
+) {
+	t.Helper()
+
+	rec := readRecord(t, name, version)
+
+	if mutatorDEK != nil {
+		orig := make([]byte, len(rec.EncryptedDEK))
+		copy(orig, rec.EncryptedDEK)
+		rec.EncryptedDEK = mutatorDEK(orig)
+	}
+	if mutatorSecret != nil {
+		orig := make([]byte, len(rec.EncryptedSecret))
+		copy(orig, rec.EncryptedSecret)
+		rec.EncryptedSecret = mutatorSecret(orig)
+	}
+
+	writeRecord(t, name, version, rec)
+
+	code, _ := get(t, mux, name, int(version))
+	if code != http.StatusInternalServerError {
+		t.Errorf("[%s] expected 500 after mutation, got %d", label, code)
+	}
+}
+
+// --- Bit-flip tests ---
+
+// TestMutation_BitFlip_EveryByteOfEncryptedDEK flips every bit of EncryptedDEK
+// one at a time. Each individual flip must cause GET to return 500.
+func TestMutation_BitFlip_EveryByteOfEncryptedDEK(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "bitflip-dek", "value")
+
+	original := readRecord(t, "bitflip-dek", 1)
+	src := make([]byte, len(original.EncryptedDEK))
+	copy(src, original.EncryptedDEK)
+
+	for byteIdx := range src {
+		for bit := 0; bit < 8; bit++ {
+			flipped := make([]byte, len(src))
+			copy(flipped, src)
+			flipped[byteIdx] ^= 1 << bit
+
+			rec := readRecord(t, "bitflip-dek", 1)
+			rec.EncryptedDEK = flipped
+			writeRecord(t, "bitflip-dek", 1, rec)
+
+			code, _ := get(t, mux, "bitflip-dek", 1)
+			if code != http.StatusInternalServerError {
+				t.Errorf("DEK byte %d bit %d: expected 500, got %d", byteIdx, bit, code)
+			}
+
+			// Restore original before next iteration.
+			writeRecord(t, "bitflip-dek", 1, original)
+		}
+	}
+}
+
+// TestMutation_BitFlip_EveryByteOfEncryptedSecret flips every bit of
+// EncryptedSecret one at a time. Each flip must cause GET to return 500.
+func TestMutation_BitFlip_EveryByteOfEncryptedSecret(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "bitflip-sec", "value")
+
+	original := readRecord(t, "bitflip-sec", 1)
+	src := make([]byte, len(original.EncryptedSecret))
+	copy(src, original.EncryptedSecret)
+
+	for byteIdx := range src {
+		for bit := 0; bit < 8; bit++ {
+			flipped := make([]byte, len(src))
+			copy(flipped, src)
+			flipped[byteIdx] ^= 1 << bit
+
+			rec := readRecord(t, "bitflip-sec", 1)
+			rec.EncryptedSecret = flipped
+			writeRecord(t, "bitflip-sec", 1, rec)
+
+			code, _ := get(t, mux, "bitflip-sec", 1)
+			if code != http.StatusInternalServerError {
+				t.Errorf("Secret byte %d bit %d: expected 500, got %d", byteIdx, bit, code)
+			}
+
+			writeRecord(t, "bitflip-sec", 1, original)
+		}
+	}
+}
+
+// --- Truncation tests ---
+
+// TestMutation_Truncate_EncryptedDEK_OneAndZeroBytes truncates EncryptedDEK
+// to len-1 bytes and then to 0 bytes. Both must cause GET to fail.
+func TestMutation_Truncate_EncryptedDEK_OneAndZeroBytes(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "trunc-dek", "value")
+	original := readRecord(t, "trunc-dek", 1)
+
+	// Truncate by 1
+	applyFieldMutation(t, mux, "trunc-dek", 1,
+		func(b []byte) []byte { return b[:len(b)-1] }, nil,
+		"DEK truncate -1")
+	writeRecord(t, "trunc-dek", 1, original)
+
+	// Truncate to 0
+	applyFieldMutation(t, mux, "trunc-dek", 1,
+		func(b []byte) []byte { return []byte{} }, nil,
+		"DEK truncate to 0")
+	writeRecord(t, "trunc-dek", 1, original)
+}
+
+// TestMutation_Truncate_EncryptedSecret_OneAndZeroBytes truncates
+// EncryptedSecret to len-1 bytes and then to 0 bytes.
+func TestMutation_Truncate_EncryptedSecret_OneAndZeroBytes(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "trunc-sec", "value")
+	original := readRecord(t, "trunc-sec", 1)
+
+	applyFieldMutation(t, mux, "trunc-sec", 1,
+		nil, func(b []byte) []byte { return b[:len(b)-1] },
+		"Secret truncate -1")
+	writeRecord(t, "trunc-sec", 1, original)
+
+	applyFieldMutation(t, mux, "trunc-sec", 1,
+		nil, func(b []byte) []byte { return []byte{} },
+		"Secret truncate to 0")
+	writeRecord(t, "trunc-sec", 1, original)
+}
+
+// --- Append extra bytes tests ---
+
+// TestMutation_Append_EncryptedDEK appends 1 and 16 extra random bytes to
+// EncryptedDEK. Both must cause GET to fail.
+func TestMutation_Append_EncryptedDEK(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "append-dek", "value")
+	original := readRecord(t, "append-dek", 1)
+
+	for _, extra := range []int{1, 16} {
+		n := extra
+		applyFieldMutation(t, mux, "append-dek", 1,
+			func(b []byte) []byte { return append(b, make([]byte, n)...) }, nil,
+			fmt.Sprintf("DEK append %d bytes", n))
+		writeRecord(t, "append-dek", 1, original)
+	}
+}
+
+// TestMutation_Append_EncryptedSecret appends 1 and 16 extra bytes to
+// EncryptedSecret. Both must cause GET to fail.
+func TestMutation_Append_EncryptedSecret(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "append-sec", "value")
+	original := readRecord(t, "append-sec", 1)
+
+	for _, extra := range []int{1, 16} {
+		n := extra
+		applyFieldMutation(t, mux, "append-sec", 1,
+			nil, func(b []byte) []byte { return append(b, make([]byte, n)...) },
+			fmt.Sprintf("Secret append %d bytes", n))
+		writeRecord(t, "append-sec", 1, original)
+	}
+}
+
+// --- Nonce prefix tamper tests ---
+// AES-GCM prepends a 12-byte nonce to the ciphertext. Corrupting the nonce
+// means the wrong nonce is used for decryption, causing authentication failure.
+
+// TestMutation_NonceTamper_EncryptedDEK flips each byte of the 12-byte nonce
+// prefix of EncryptedDEK one at a time.
+func TestMutation_NonceTamper_EncryptedDEK(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "nonce-dek", "value")
+	original := readRecord(t, "nonce-dek", 1)
+
+	const nonceSize = 12
+	for i := 0; i < nonceSize; i++ {
+		idx := i
+		applyFieldMutation(t, mux, "nonce-dek", 1,
+			func(b []byte) []byte {
+				b[idx] ^= 0xFF
+				return b
+			}, nil,
+			fmt.Sprintf("DEK nonce byte %d", idx))
+		writeRecord(t, "nonce-dek", 1, original)
+	}
+}
+
+// TestMutation_NonceTamper_EncryptedSecret flips each byte of the 12-byte
+// nonce prefix of EncryptedSecret one at a time.
+func TestMutation_NonceTamper_EncryptedSecret(t *testing.T) {
+	defer setupDB(t)()
+	mux := makeRouter(kek)
+	put(t, mux, "nonce-sec", "value")
+	original := readRecord(t, "nonce-sec", 1)
+
+	const nonceSize = 12
+	for i := 0; i < nonceSize; i++ {
+		idx := i
+		applyFieldMutation(t, mux, "nonce-sec", 1,
+			nil, func(b []byte) []byte {
+				b[idx] ^= 0xFF
+				return b
+			},
+			fmt.Sprintf("Secret nonce byte %d", idx))
+		writeRecord(t, "nonce-sec", 1, original)
+	}
+}
