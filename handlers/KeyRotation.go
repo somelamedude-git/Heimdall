@@ -21,8 +21,8 @@ type KeyMetaData struct {
 }
 
 type KeyVersion struct {
-	secret_name    string
-	secret_version uint64
+	SecretName    string
+	SecretVersion uint64
 }
 
 func AddKey(KEK []byte) error {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -49,8 +50,40 @@ func validateName(name string) (string, int) {
 	return "", 0
 }
 
-func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
+var errConcurrentModification = errors.New("secret version or active KEK changed during PUT")
+
+func latestVersion(bucket *bolt.Bucket) (uint64, error) {
+	if bucket == nil {
+		return 0, nil
+	}
+
+	key, _ := bucket.Cursor().Last()
+
+	if key == nil {
+		return 0, nil
+	}
+
+	if len(key) != 8 {
+		return 0, errBadVersionKey
+	}
+
+	return binary.BigEndian.Uint64(key), nil
+}
+
+// Composite index: [KEK version][secret name][secret version]
+func makeKEKIndexKey(kekVersion uint64, name string, secretVersion uint64) []byte {
+	key := make([]byte, 8+len(name)+8)
+
+	binary.BigEndian.PutUint64(key[:8], kekVersion)
+	copy(key[8:], name)
+	binary.BigEndian.PutUint64(key[8+len(name):], secretVersion)
+
+	return key
+}
+
+func PutHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+
 	if msg, status := validateName(name); msg != "" {
 		http.Error(w, msg, status)
 		return
@@ -58,73 +91,195 @@ func PutHandler(w http.ResponseWriter, r *http.Request, KEK []byte) {
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 	if err != nil {
-		if err.Error() == "http: request body too large" {
-			http.Error(w, "Request body exceeds 64 KB limit", http.StatusRequestEntityTooLarge)
+		var maxErr *http.MaxBytesError
+
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Request body exceeds 64 KB limit",
+				http.StatusRequestEntityTooLarge)
 		} else {
-			http.Error(w, "Failed to read request body", http.StatusInternalServerError)
+			http.Error(w, "Invalid request body",
+				http.StatusBadRequest)
 		}
 		return
 	}
 
+	var (
+		kekdata        KeyMetaData
+		currentVersion uint64
+	)
+
+	err = database.DB.View(func(tx *bolt.Tx) error {
+		activeKey := tx.Bucket([]byte("ActivePointer"))
+		if activeKey == nil {
+			return errors.New("ActivePointer bucket does not exist")
+		}
+
+		kekmd := activeKey.Get([]byte("EncryptionKey"))
+		if kekmd == nil {
+			return errors.New("active encryption key metadata not found")
+		}
+
+		if err := json.Unmarshal(kekmd, &kekdata); err != nil {
+			return fmt.Errorf("decode active KEK metadata: %w", err)
+		}
+
+		if len(kekdata.Key) == 0 {
+			return errors.New("active KEK is empty")
+		}
+
+		secrets := tx.Bucket([]byte("Secrets"))
+
+		var target *bolt.Bucket
+		if secrets != nil {
+			target = secrets.Bucket([]byte(name))
+		}
+
+		var err error
+		currentVersion, err = latestVersion(target)
+		if err != nil {
+			return fmt.Errorf("retrieve latest secret version: %w", err)
+		}
+
+		if currentVersion == ^uint64(0) {
+			return errors.New("secret version counter exhausted")
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		log.Printf("PutHandler: metadata retrieval failed for %q: %v", name, err)
+		http.Error(w, "Failed to retrieve secret metadata",
+			http.StatusInternalServerError)
+		return
+	}
+
+	version := currentVersion + 1
+	currTime := time.Now()
+
 	plainDEK := utils.GenerateRandom(32)
+
+	dekAAD := utils.BuildAAD(name, currTime, version, "DEK")
+
+	encryptedDEK, err := utils.EncryptGCM(
+		plainDEK, kekdata.Key, dekAAD,
+	)
+	if err != nil {
+		log.Printf("PutHandler: DEK encryption failed for %q: %v", name, err)
+		http.Error(w, "Failed to encrypt secret",
+			http.StatusInternalServerError)
+		return
+	}
+
+	dataAAD := utils.BuildAAD(name, currTime, version, "data")
+
+	encryptedSecret, err := utils.EncryptGCM(
+		body, plainDEK, dataAAD,
+	)
+	if err != nil {
+		log.Printf("PutHandler: secret encryption failed for %q: %v", name, err)
+		http.Error(w, "Failed to encrypt secret",
+			http.StatusInternalServerError)
+		return
+	}
+
+	secret := Secret{
+		EncryptedDEK:    encryptedDEK,
+		EncryptedSecret: encryptedSecret,
+		Tombstone:       false,
+		CreatedAt:       currTime,
+	}
+
+	data, err := json.Marshal(secret)
+	if err != nil {
+		log.Printf("PutHandler: secret serialization failed for %q: %v", name, err)
+		http.Error(w, "Failed to store secret",
+			http.StatusInternalServerError)
+		return
+	}
 
 	err = database.DB.Update(func(tx *bolt.Tx) error {
 		secrets, err := tx.CreateBucketIfNotExists([]byte("Secrets"))
 		if err != nil {
-			return err
+			return fmt.Errorf("create Secrets bucket: %w", err)
 		}
 
 		target, err := secrets.CreateBucketIfNotExists([]byte(name))
 		if err != nil {
-			return err
+			return fmt.Errorf("create secret bucket %q: %w", name, err)
 		}
 
-		cursor := target.Cursor()
-		key, _ := cursor.Last()
-
-		var version uint64
-		if key != nil {
-			version = binary.BigEndian.Uint64(key)
-		}
-		version++
-
-		currTime := time.Now()
-
-		DEKAAD := utils.BuildAAD(name, currTime, version, "DEK")
-		DEK, err := utils.EncryptGCM(plainDEK, KEK, DEKAAD)
-
+		latest, err := latestVersion(target)
 		if err != nil {
-			return err
+			return fmt.Errorf("check latest secret version: %w", err)
 		}
 
-		AAD := utils.BuildAAD(name, currTime, version, "data")
-		encrypted, err := utils.EncryptGCM(body, plainDEK, AAD)
-
-		if err != nil {
-			return err
+		if latest != currentVersion {
+			return errConcurrentModification
 		}
 
-		secret := Secret{
-			EncryptedDEK:    DEK,
-			EncryptedSecret: encrypted,
-			Tombstone:       false,
-			CreatedAt:       currTime,
+		activeKey := tx.Bucket([]byte("ActivePointer"))
+		if activeKey == nil {
+			return errors.New("ActivePointer bucket missing during commit")
 		}
 
-		data, err := json.Marshal(secret)
+		kekmd := activeKey.Get([]byte("EncryptionKey"))
+		if kekmd == nil {
+			return errors.New("active KEK metadata missing during commit")
+		}
 
-		if err != nil {
-			return err
+		var currentKEK KeyMetaData
+		if err := json.Unmarshal(kekmd, &currentKEK); err != nil {
+			return fmt.Errorf("decode active KEK during commit: %w", err)
+		}
+
+		if currentKEK.Ver != kekdata.Ver {
+			return errConcurrentModification
 		}
 
 		newKey := make([]byte, 8)
 		binary.BigEndian.PutUint64(newKey, version)
 
-		return target.Put(newKey, data)
+		if err := target.Put(newKey, data); err != nil {
+			return fmt.Errorf("write secret version: %w", err)
+		}
+
+		// Persist the corresponding KEK-version index entry.
+		index, err := tx.CreateBucketIfNotExists([]byte("KeyDataVersions"))
+		if err != nil {
+			return fmt.Errorf("create KeyDataVersions bucket: %w", err)
+		}
+
+		indexKey := makeKEKIndexKey(kekdata.Ver, name, version)
+
+		desc := KeyVersion{
+			SecretName:    name,
+			SecretVersion: version,
+		}
+
+		descData, err := json.Marshal(desc)
+		if err != nil {
+			return fmt.Errorf("serialize version index: %w", err)
+		}
+
+		if err := index.Put(indexKey, descData); err != nil {
+			return fmt.Errorf("write version index: %w", err)
+		}
+
+		return nil
 	})
 
 	if err != nil {
-		http.Error(w, "Failed to store secret", http.StatusInternalServerError)
+		log.Printf("PutHandler: commit failed for %q: %v", name, err)
+
+		if errors.Is(err, errConcurrentModification) {
+			http.Error(w, "Secret or encryption key changed; retry request",
+				http.StatusConflict)
+			return
+		}
+
+		http.Error(w, "Failed to store secret",
+			http.StatusInternalServerError)
 		return
 	}
 

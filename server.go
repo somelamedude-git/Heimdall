@@ -29,8 +29,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /put/{name}", func(w http.ResponseWriter, r *http.Request) {
-		KEK := []byte(os.Getenv("KEK"))
-		handlers.PutHandler(w, r, KEK)
+		handlers.PutHandler(w, r)
 	})
 
 	mux.HandleFunc("GET /get/{name}", func(w http.ResponseWriter, r *http.Request) {
