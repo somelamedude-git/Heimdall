@@ -96,14 +96,17 @@ func AddKey(KEK []byte) error {
 	})
 }
 
-type Batches struct {
+type Batch struct {
+	Versions []KeyVersion
 }
 
 // Usage of this function: It can be called by the Add key function, or simply, we can wait for it to be updated into the database
 // If success is received hitherto, then all the previous instances of this go-routine must be stopped which cascades to the sweep routine
 // and a new go routine for the new key is started
 
-func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batches) error { // arguments are recent key number and a universal context which i will use
+func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batch) error { // arguments are recent key number and a universal context which i will use
+	var batch Batch
+	defer close(batches)
 
 	err := database.DB.View(func(tx *bbolt.Tx) error {
 		index := tx.Bucket([]byte("KeyDataVersions"))
@@ -124,14 +127,32 @@ func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batche
 		}
 
 		for ; key != nil; key, value = c.Prev() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 
+			var entry KeyVersion
+
+			if err := json.Unmarshal(value, &entry); err != nil {
+				return err
+			}
+
+			batch.Versions = append(batch.Versions, entry)
+
+			if len(batch.Versions) >= 100 {
+				select {
+				case batches <- batch:
+					batch = Batch{}
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 		}
-
 		return nil
 	})
 	return err
 }
 
-func Sweep(batches <-chan Batches, ctx context.Context) error {
+func Sweep(batches <-chan Batch, ctx context.Context) error {
 	return nil
 }
