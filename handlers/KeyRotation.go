@@ -2,6 +2,7 @@ package handlers
 
 import (
 	database "Heimdall/bbolt_db"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -93,4 +94,44 @@ func AddKey(KEK []byte) error {
 
 		return nil
 	})
+}
+
+type Batches struct {
+}
+
+// Usage of this function: It can be called by the Add key function, or simply, we can wait for it to be updated into the database
+// If success is received hitherto, then all the previous instances of this go-routine must be stopped which cascades to the sweep routine
+// and a new go routine for the new key is started
+
+func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batches) error { // arguments are recent key number and a universal context which i will use
+
+	err := database.DB.View(func(tx *bbolt.Tx) error {
+		index := tx.Bucket([]byte("KeyDataVersions"))
+
+		if index == nil {
+			return fmt.Errorf("No existing records")
+		}
+
+		c := index.Cursor()
+		boundary := makeKEKIndexKey(keyNumber, "", 0)
+
+		key, value := c.Seek(boundary)
+
+		if key == nil {
+			key, value = c.Last()
+		} else {
+			key, value = c.Prev()
+		}
+
+		for ; key != nil; key, value = c.Prev() {
+
+		}
+
+		return nil
+	})
+	return err
+}
+
+func Sweep(batches <-chan Batches, ctx context.Context) error {
+	return nil
 }
