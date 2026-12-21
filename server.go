@@ -6,6 +6,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof on http.DefaultServeMux
 	"os"
 	"os/signal"
 	"syscall"
@@ -33,8 +34,7 @@ func main() {
 	})
 
 	mux.HandleFunc("GET /get/{name}", func(w http.ResponseWriter, r *http.Request) {
-		KEK := []byte(os.Getenv("KEK"))
-		handlers.GetHandler(w, r, KEK)
+		handlers.GetHandler(w, r)
 	})
 
 	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
@@ -50,6 +50,18 @@ func main() {
 		WriteTimeout:   10 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 	}
+
+	// pprof endpoint on a separate localhost-only port — never expose externally.
+	go func() {
+		pprofSrv := &http.Server{
+			Addr:    "127.0.0.1:6060",
+			Handler: http.DefaultServeMux, // pprof registered itself here
+		}
+		log.Printf("pprof listening on %s", pprofSrv.Addr)
+		if err := pprofSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("pprof server: %v", err)
+		}
+	}()
 
 	go StartServer(s)
 
