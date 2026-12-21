@@ -26,6 +26,12 @@ type KeyVersion struct {
 	SecretVersion uint64
 }
 
+type KeyVersion2 struct { // I will merge this with the first later, current design requires this
+	SecretName    string
+	SecretVersion uint64
+	KEKVersion    uint64
+}
+
 func AddKey(KEK []byte) error {
 	if len(KEK) == 0 {
 		return errors.New("KEK cannot be empty")
@@ -97,16 +103,17 @@ func AddKey(KEK []byte) error {
 }
 
 type Batch struct {
-	Versions []KeyVersion
+	Versions []KeyVersion2
 }
 
 // Usage of this function: It can be called by the Add key function, or simply, we can wait for it to be updated into the database
 // If success is received hitherto, then all the previous instances of this go-routine must be stopped which cascades to the sweep routine
 // and a new go routine for the new key is started
 
-func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batch) error { // arguments are recent key number and a universal context which i will use
+func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batch, done chan<- struct{}) error { // arguments are recent key number and a universal context which i will use
 	var batch Batch
 	defer close(batches)
+	defer close(done)
 
 	err := database.DB.View(func(tx *bbolt.Tx) error {
 		index := tx.Bucket([]byte("KeyDataVersions"))
@@ -131,11 +138,13 @@ func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batch)
 				return err
 			}
 
-			var entry KeyVersion
+			var entry KeyVersion2
 
 			if err := json.Unmarshal(value, &entry); err != nil {
 				return err
 			}
+
+			entry.KEKVersion = binary.BigEndian.Uint64(key[:8])
 
 			batch.Versions = append(batch.Versions, entry)
 
@@ -148,11 +157,20 @@ func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batch)
 				}
 			}
 		}
+		done <- struct{}{}
+
 		return nil
 	})
 	return err
-}
+} // I have not considered leftovers, as I will be using lazy updates, a little easier code and process is done
 
-func Sweep(batches <-chan Batch, ctx context.Context) error {
-	return nil
+// Now for sweep, it will be receiving the data from the channel
+// Introducing KEK and version as parameters temporarily, or will figure it out
+
+func Sweep(batches <-chan Batch, ctx context.Context, done <-chan struct{}, KEK []byte, version uint64) error {
+	err := database.DB.Batch(func(tx *bbolt.Tx) error {
+
+		return nil
+	})
+	return err
 }
