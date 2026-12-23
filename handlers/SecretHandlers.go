@@ -374,7 +374,6 @@ func GetHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Decryption failed", http.StatusInternalServerError)
 		return
 	}
-
 	w.Write(plainData)
 }
 

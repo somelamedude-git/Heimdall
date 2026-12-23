@@ -169,6 +169,7 @@ func ProduceBatches(ctx context.Context, keyNumber uint64, batches chan<- Batch,
 
 func Sweep(batches <-chan Batch, ctx context.Context, done <-chan struct{}, KEK []byte, version uint64) error {
 	err := database.DB.Batch(func(tx *bbolt.Tx) error {
+		
 
 		return nil
 	})
