@@ -40,9 +40,9 @@ func main() {
 		handlers.PutHandler(w, r)
 	})
 
-	mux.HandleFunc("GET /get/{name}", func(w http.ResponseWriter, r *http.Request) {
-		handlers.GetHandler(w, r)
-	})
+	mux.Handle("GET /get/{name}", noStore(
+		http.HandlerFunc(handlers.GetHandler),
+	))
 
 	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
 	mux.HandleFunc("DELETE /delete/{name}", handlers.DeleteHandler)
