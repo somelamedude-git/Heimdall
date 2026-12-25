@@ -2,6 +2,8 @@ package CA
 
 import (
 	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
@@ -33,4 +35,28 @@ func NewRootCertificateTemplate() *x509.Certificate {
 	}
 
 	return ca
+}
+
+func KeyGenerator() (*rsa.PrivateKey, error) {
+	caPrivKey, err := rsa.GenerateKey(rand.Reader, 4096)
+	if err != nil {
+		return nil, err
+	}
+	return caPrivKey, nil
+}
+
+func CreateCertificate() ([]byte, error) {
+	caPrivKey, err := KeyGenerator()
+	if err != nil {
+		return nil, err
+	}
+
+	ca := NewRootCertificateTemplate()
+
+	caBytes, err := x509.CreateCertificate(rand.Reader, ca, ca, &caPrivKey.PublicKey, caPrivKey)
+	if err != nil {
+		return nil, err
+	}
+
+	return caBytes, nil
 }
