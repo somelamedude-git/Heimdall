@@ -4,6 +4,7 @@ import (
 	database "Heimdall/bbolt_db"
 	"Heimdall/handlers"
 	"context"
+	"crypto/tls"
 	"log"
 	"net/http"
 	_ "net/http/pprof" // registers /debug/pprof on http.DefaultServeMux
@@ -16,7 +17,7 @@ import (
 )
 
 func StartServer(s *http.Server) {
-	s.ListenAndServe()
+	s.ListenAndServeTLS("cert.pem", "key.pem")
 }
 
 func noStore(next http.Handler) http.Handler {
@@ -56,6 +57,9 @@ func main() {
 		ReadTimeout:    10 * time.Second,
 		WriteTimeout:   10 * time.Second,
 		MaxHeaderBytes: 1 << 20,
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13,
+		},
 	}
 
 	// pprof endpoint on a separate localhost-only port — never expose externally.
