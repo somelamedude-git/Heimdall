@@ -20,55 +20,58 @@ type RootCA struct {
 	PrivateKeyPEM  *bytes.Buffer
 }
 
-// Creating a certificate template
+func randSerial() (*big.Int, error) {
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	return serial, nil
+}
 
-func NewRootCertificateTemplate(organisation string, country string, StreetAddress string, postalCode string, locality string, province string) *x509.Certificate {
-	ca := &x509.Certificate{
-		SerialNumber: big.NewInt(2026),
+func NewRootCertificateTemplate(organisation, country, streetAddress, postalCode, locality, province string) (*x509.Certificate, error) {
+	serial, err := randSerial()
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+
+	return &x509.Certificate{
+		SerialNumber: serial,
 		Subject: pkix.Name{
 			Organization:  []string{organisation},
 			Country:       []string{country},
 			Province:      []string{province},
 			Locality:      []string{locality},
-			StreetAddress: []string{StreetAddress},
+			StreetAddress: []string{streetAddress},
 			PostalCode:    []string{postalCode},
 		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().AddDate(10, 0, 0),
-		IsCA:                  true,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		NotBefore: now.Add(-1 * time.Minute), // clock-skew guard
+		NotAfter:  now.AddDate(10, 0, 0),
+		IsCA:      true,
+		KeyUsage: x509.KeyUsageDigitalSignature |
+			x509.KeyUsageCertSign |
+			x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
-	}
-
-	return ca
+	}, nil
 }
 
 func KeyGenerator() (*ecdsa.PrivateKey, error) {
-	caPrivKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	return caPrivKey, nil
+	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 }
 
-// 
-
-func CreateCertificate(organisation string, country string, StreetAddress string, postalCode string, locality string, province string) (*RootCA, error) {
-	caPrivKey, err := KeyGenerator()
+func CreateRootCA(organisation, country, streetAddress, postalCode, locality, province string) (*RootCA, error) {
+	privKey, err := KeyGenerator()
 	if err != nil {
 		return nil, err
 	}
 
-	caTemplate := NewRootCertificateTemplate(organisation, country, StreetAddress, postalCode, locality, province)
+	template, err := NewRootCertificateTemplate(organisation, country, streetAddress, postalCode, locality, province)
+	if err != nil {
+		return nil, err
+	}
 
-	caBytes, err := x509.CreateCertificate(
-		rand.Reader,
-		caTemplate,
-		caTemplate,
-		&caPrivKey.PublicKey,
-		caPrivKey,
-	)
+	caBytes, err := x509.CreateCertificate(rand.Reader, template, template, &privKey.PublicKey, privKey)
 	if err != nil {
 		return nil, err
 	}
@@ -78,59 +81,45 @@ func CreateCertificate(organisation string, country string, StreetAddress string
 		return nil, err
 	}
 
-	certPEM, keyPEM, err := PemEncode(caBytes, caPrivKey)
+	certPEM, keyPEM, err := PemEncode(caBytes, privKey)
 	if err != nil {
 		return nil, err
 	}
 
 	return &RootCA{
-		PrivateKey:     caPrivKey,
+		PrivateKey:     privKey,
 		Certificate:    certificate,
 		CertificatePEM: certPEM,
 		PrivateKeyPEM:  keyPEM,
 	}, nil
 }
 
-func PemEncode(caBytes []byte, certPrivKey *ecdsa.PrivateKey) (*bytes.Buffer, *bytes.Buffer, error) {
-	certPem := new(bytes.Buffer)
-	err := pem.Encode(certPem, &pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: caBytes,
-	})
+func PemEncode(certDER []byte, privKey *ecdsa.PrivateKey) (*bytes.Buffer, *bytes.Buffer, error) {
+	certPEM := new(bytes.Buffer)
+	if err := pem.Encode(certPEM, &pem.Block{Type: "CERTIFICATE", Bytes: certDER}); err != nil {
+		return nil, nil, err
+	}
+
+	keyDER, err := x509.MarshalECPrivateKey(privKey)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	certPrivKeyPem := new(bytes.Buffer)
-	keyBytes, err := x509.MarshalECPrivateKey(certPrivKey)
-	if err != nil {
+	keyPEM := new(bytes.Buffer)
+	if err := pem.Encode(keyPEM, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); err != nil {
 		return nil, nil, err
 	}
 
-	err = pem.Encode(certPrivKeyPem, &pem.Block{
-		Type:  "EC PRIVATE KEY",
-		Bytes: keyBytes,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return certPem, certPrivKeyPem, nil
+	return certPEM, keyPEM, nil
 }
 
 func (ca *RootCA) SaveToDisk() error {
-	certPem, keyPem, err := PemEncode(ca.Certificate.Raw, ca.PrivateKey)
-
+	certPEM, keyPEM, err := PemEncode(ca.Certificate.Raw, ca.PrivateKey)
 	if err != nil {
 		return err
 	}
-
-	if err := os.WriteFile("rootCA.pem", certPem.Bytes(), 0664); err != nil {
+	if err := os.WriteFile("rootCA.pem", certPEM.Bytes(), 0644); err != nil {
 		return err
 	}
-
-	if err := os.WriteFile("rootCA-key.pem", keyPem.Bytes(), 0600); err != nil {
-		return err
-	}
-	return nil
+	return os.WriteFile("rootCA-key.pem", keyPEM.Bytes(), 0600)
 }

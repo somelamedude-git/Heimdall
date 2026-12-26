@@ -5,9 +5,10 @@ import (
 	"Heimdall/handlers"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"log"
 	"net/http"
-	_ "net/http/pprof" // registers /debug/pprof on http.DefaultServeMux
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -17,34 +18,38 @@ import (
 )
 
 func StartServer(s *http.Server) {
-	s.ListenAndServeTLS("cert.pem", "key.pem")
+	if err := s.ListenAndServeTLS("cert.pem", "key.pem"); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("server: %v", err)
+	}
 }
 
 func noStore(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-control", "no-store")
+		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
 }
 
 func main() {
-	err := godotenv.Load()
-	if err != nil {
+	if err := godotenv.Load(); err != nil {
 		log.Fatalf("Error loading .env file: %v", err)
 	}
 
 	database.InitDB()
 	defer database.DB.Close()
 
+	rootCAPEM, err := os.ReadFile("rootCA.pem")
+	if err != nil {
+		log.Fatalf("read rootCA.pem: %v — run `go run ./CA/cmd` to generate certificates", err)
+	}
+	clientCAs := x509.NewCertPool()
+	if !clientCAs.AppendCertsFromPEM(rootCAPEM) {
+		log.Fatal("failed to parse rootCA.pem")
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /put/{name}", func(w http.ResponseWriter, r *http.Request) {
-		handlers.PutHandler(w, r)
-	})
-
-	mux.Handle("GET /get/{name}", noStore(
-		http.HandlerFunc(handlers.GetHandler),
-	))
-
+	mux.HandleFunc("POST /put/{name}", handlers.PutHandler)
+	mux.Handle("GET /get/{name}", noStore(http.HandlerFunc(handlers.GetHandler)))
 	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
 	mux.HandleFunc("DELETE /delete/{name}", handlers.DeleteHandler)
 
@@ -58,15 +63,17 @@ func main() {
 		WriteTimeout:   10 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 		TLSConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
+			MinVersion: tls.VersionTLS13,
+
+			ClientAuth: tls.RequireAndVerifyClientCert,
+			ClientCAs:  clientCAs,
 		},
 	}
 
-	// pprof endpoint on a separate localhost-only port — never expose externally.
 	go func() {
 		pprofSrv := &http.Server{
 			Addr:    "127.0.0.1:6060",
-			Handler: http.DefaultServeMux, // pprof registered itself here
+			Handler: http.DefaultServeMux,
 		}
 		log.Printf("pprof listening on %s", pprofSrv.Addr)
 		if err := pprofSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -75,6 +82,7 @@ func main() {
 	}()
 
 	go StartServer(s)
+	log.Printf("Heimdall listening on %s (mTLS)", s.Addr)
 
 	<-ctx.Done()
 
@@ -82,6 +90,6 @@ func main() {
 	defer cancel()
 
 	if err := s.Shutdown(shutdownCtx); err != nil {
-		log.Print(err)
+		log.Printf("shutdown: %v", err)
 	}
 }

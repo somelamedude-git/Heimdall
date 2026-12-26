@@ -1,3 +1,7 @@
 .env
 cert.pem
 key.pem
+client-cert.pem
+client-key.pem
+rootCA-key.pem
+rootCA.pem
