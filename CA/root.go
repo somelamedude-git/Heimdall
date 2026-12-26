@@ -1,11 +1,13 @@
 package CA
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"math/big"
 	"time"
 )
@@ -59,4 +61,20 @@ func CreateCertificate() ([]byte, error) {
 	}
 
 	return caBytes, nil
+}
+
+func PemEncode(caBytes []byte, certPrivKey *rsa.PrivateKey) (*bytes.Buffer, *bytes.Buffer) {
+	certPem := new(bytes.Buffer)
+	pem.Encode(certPem, &pem.Block{
+		Type:  "Certificate",
+		Bytes: caBytes,
+	})
+
+	certPrivKeyPem := new(bytes.Buffer)
+	pem.Encode(certPrivKeyPem, &pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(certPrivKey),
+	})
+
+	return certPem, certPrivKeyPem
 }
