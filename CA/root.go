@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"time"
 )
 
@@ -111,4 +112,21 @@ func PemEncode(caBytes []byte, certPrivKey *ecdsa.PrivateKey) (*bytes.Buffer, *b
 	}
 
 	return certPem, certPrivKeyPem, nil
+}
+
+func (ca *RootCA) SaveToDisk() error {
+	certPem, keyPem, err := PemEncode(ca.Certificate.Raw, ca.PrivateKey)
+
+	if err != nil {
+		return err
+	}
+
+	if err := os.WriteFile("rootCA.pem", certPem.Bytes(), 0664); err != nil {
+		return err
+	}
+
+	if err := os.WriteFile("rootCA-key.pem", keyPem.Bytes(), 0600); err != nil {
+		return err
+	}
+	return nil
 }
