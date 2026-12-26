@@ -1,4 +1,4 @@
-package CA
+package ca
 
 import (
 	"bytes"
@@ -13,8 +13,10 @@ import (
 )
 
 type RootCA struct {
-	PrivateKey  *ecdsa.PrivateKey
-	Certificate *x509.Certificate
+	PrivateKey     *ecdsa.PrivateKey
+	Certificate    *x509.Certificate
+	CertificatePEM *bytes.Buffer
+	PrivateKeyPEM  *bytes.Buffer
 }
 
 func NewRootCertificateTemplate() *x509.Certificate {
@@ -47,20 +49,41 @@ func KeyGenerator() (*ecdsa.PrivateKey, error) {
 	return caPrivKey, nil
 }
 
-func CreateCertificate() ([]byte, error) {
+func CreateCertificate() (*RootCA, error) {
 	caPrivKey, err := KeyGenerator()
 	if err != nil {
 		return nil, err
 	}
 
-	ca := NewRootCertificateTemplate()
+	caTemplate := NewRootCertificateTemplate()
 
-	caBytes, err := x509.CreateCertificate(rand.Reader, ca, ca, &caPrivKey.PublicKey, caPrivKey)
+	caBytes, err := x509.CreateCertificate(
+		rand.Reader,
+		caTemplate,
+		caTemplate,
+		&caPrivKey.PublicKey,
+		caPrivKey,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	return caBytes, nil
+	certificate, err := x509.ParseCertificate(caBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	certPEM, keyPEM, err := PemEncode(caBytes, caPrivKey)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RootCA{
+		PrivateKey:     caPrivKey,
+		Certificate:    certificate,
+		CertificatePEM: certPEM,
+		PrivateKeyPEM:  keyPEM,
+	}, nil
 }
 
 func PemEncode(caBytes []byte, certPrivKey *ecdsa.PrivateKey) (*bytes.Buffer, *bytes.Buffer, error) {
