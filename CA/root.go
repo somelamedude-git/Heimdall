@@ -20,16 +20,18 @@ type RootCA struct {
 	PrivateKeyPEM  *bytes.Buffer
 }
 
-func NewRootCertificateTemplate() *x509.Certificate {
+// Creating a certificate template
+
+func NewRootCertificateTemplate(organisation string, country string, StreetAddress string, postalCode string, locality string, province string) *x509.Certificate {
 	ca := &x509.Certificate{
 		SerialNumber: big.NewInt(2026),
 		Subject: pkix.Name{
-			Organization:  []string{"Root cert"},
-			Country:       []string{"IN"},
-			Province:      []string{},
-			Locality:      []string{"Mohali"},
-			StreetAddress: []string{"placeholder"},
-			PostalCode:    []string{"140603"},
+			Organization:  []string{organisation},
+			Country:       []string{country},
+			Province:      []string{province},
+			Locality:      []string{locality},
+			StreetAddress: []string{StreetAddress},
+			PostalCode:    []string{postalCode},
 		},
 		NotBefore:             time.Now(),
 		NotAfter:              time.Now().AddDate(10, 0, 0),
@@ -50,13 +52,15 @@ func KeyGenerator() (*ecdsa.PrivateKey, error) {
 	return caPrivKey, nil
 }
 
-func CreateCertificate() (*RootCA, error) {
+// 
+
+func CreateCertificate(organisation string, country string, StreetAddress string, postalCode string, locality string, province string) (*RootCA, error) {
 	caPrivKey, err := KeyGenerator()
 	if err != nil {
 		return nil, err
 	}
 
-	caTemplate := NewRootCertificateTemplate()
+	caTemplate := NewRootCertificateTemplate(organisation, country, StreetAddress, postalCode, locality, province)
 
 	caBytes, err := x509.CreateCertificate(
 		rand.Reader,
