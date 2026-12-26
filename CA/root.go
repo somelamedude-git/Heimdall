@@ -3,8 +3,8 @@ package CA
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -22,7 +22,7 @@ func NewRootCertificateTemplate() *x509.Certificate {
 		SerialNumber: big.NewInt(2026),
 		Subject: pkix.Name{
 			Organization:  []string{"Root cert"},
-			Country:       []string{"India"},
+			Country:       []string{"IN"},
 			Province:      []string{},
 			Locality:      []string{"Mohali"},
 			StreetAddress: []string{"placeholder"},
@@ -39,8 +39,8 @@ func NewRootCertificateTemplate() *x509.Certificate {
 	return ca
 }
 
-func KeyGenerator() (*rsa.PrivateKey, error) {
-	caPrivKey, err := rsa.GenerateKey(rand.Reader, 4096)
+func KeyGenerator() (*ecdsa.PrivateKey, error) {
+	caPrivKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -63,18 +63,29 @@ func CreateCertificate() ([]byte, error) {
 	return caBytes, nil
 }
 
-func PemEncode(caBytes []byte, certPrivKey *rsa.PrivateKey) (*bytes.Buffer, *bytes.Buffer) {
+func PemEncode(caBytes []byte, certPrivKey *ecdsa.PrivateKey) (*bytes.Buffer, *bytes.Buffer, error) {
 	certPem := new(bytes.Buffer)
-	pem.Encode(certPem, &pem.Block{
-		Type:  "Certificate",
+	err := pem.Encode(certPem, &pem.Block{
+		Type:  "CERTIFICATE",
 		Bytes: caBytes,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
 
 	certPrivKeyPem := new(bytes.Buffer)
-	pem.Encode(certPrivKeyPem, &pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(certPrivKey),
-	})
+	keyBytes, err := x509.MarshalECPrivateKey(certPrivKey)
+	if err != nil {
+		return nil, nil, err
+	}
 
-	return certPem, certPrivKeyPem
+	err = pem.Encode(certPrivKeyPem, &pem.Block{
+		Type:  "EC PRIVATE KEY",
+		Bytes: keyBytes,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return certPem, certPrivKeyPem, nil
 }
