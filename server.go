@@ -3,6 +3,7 @@ package main
 import (
 	database "Heimdall/bbolt_db"
 	"Heimdall/handlers"
+	"Heimdall/middleware"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -48,10 +49,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /put/{name}", handlers.PutHandler)
-	mux.Handle("GET /get/{name}", noStore(http.HandlerFunc(handlers.GetHandler)))
-	mux.HandleFunc("DESTROY /delete/{name}", handlers.DestroyHandler)
-	mux.HandleFunc("DELETE /delete/{name}", handlers.DeleteHandler)
+	mux.Handle("POST /put/{name}", middleware.IdentityMiddleware(http.HandlerFunc(handlers.PutHandler)))
+	mux.Handle("GET /get/{name}", middleware.IdentityMiddleware(noStore(http.HandlerFunc(handlers.GetHandler))))
+	mux.Handle("DESTROY /delete/{name}", middleware.IdentityMiddleware(http.HandlerFunc(handlers.DestroyHandler)))
+	mux.Handle("DELETE /delete/{name}", middleware.IdentityMiddleware(http.HandlerFunc(handlers.DeleteHandler)))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
